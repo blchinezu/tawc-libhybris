@@ -2431,6 +2431,13 @@ int _hybris_hook_open(const char *pathname, int flags, ...)
     return open(target_path, flags, mode);
 }
 
+/* bionic's checked open(): on its own it would leave errno in bionic's place,
+ * while the caller asks for glibc's. */
+int _hybris_hook___open_2(const char *pathname, int flags)
+{
+    return _hybris_hook_open(pathname, flags);
+}
+
 /**
  * Wrap some GCC builtin functions, which don't have any address
  */
@@ -2459,7 +2466,7 @@ __THROW int _hybris_hook___snprintf_chk (char *__restrict __s, size_t __n, int _
 
 /* Bionic TLS compat for stock (unpatched) Android firmware.
  *
- * Layout, per thread (zero-initialised by glibc TLS image init):
+ * Layout, per thread (from the TLS image: zero but for slots -1 and 1):
  *
  *   tls_static_tls[0..7]    = TLS_SLOT_BIONIC_TLS (-> bionic_tls_ptr),
  *                              the lone bionic negative slot in this Q
@@ -2521,22 +2528,47 @@ __THROW int _hybris_hook___snprintf_chk (char *__restrict __s, size_t __n, int _
 #define BIONIC_TPIDR_OFFSET      8    /* matches StaticTlsLayout::offset_thread_pointer() with MIN_TLS_SLOT=-1 (bionic Q) */
 #define BIONIC_TLS_PTR_OFFSET    0    /* slot -1 (TLS_SLOT_BIONIC_TLS) at TP-8 = 0 */
 #define BIONIC_TLS_COMPAT_SIZE   16384
+/* slot 1 (TLS_SLOT_THREAD_ID) at TP+8: bionic libc dereferences this
+ * as a pthread_internal_t* in every syscall wrapper's errno-set path
+ * (__set_errno_internal does `str w9, [x8, #776]` after loading slot 1,
+ * where 776 = pthread_internal_t::errno_value), and in __cxa_thread_*
+ * for per-thread atexit lists. Without a populated shadow, vendors
+ * whose code paths hit a libc syscall failure (e.g. Pixel's
+ * mapper.pixel.so mmap'ing a gralloc buffer fd) NULL-deref at +0x308.
+ * Shadow size chosen to comfortably cover Q's pthread_internal_t
+ * (~2 KiB) plus headroom for future bionic versions that grow it. */
+#define BIONIC_THREAD_ID_PTR_OFFSET  (BIONIC_TPIDR_OFFSET + 8)  /* TP+8 = 16 */
+#define BIONIC_PTHREAD_SHADOW_SIZE   8192
 
 static pthread_key_t bionic_tls_cleanup_key;
+static pthread_key_t pthread_shadow_cleanup_key;
 static pthread_once_t bionic_tls_key_once = PTHREAD_ONCE_INIT;
 
-static void _bionic_tls_cleanup(void *ptr)
-{
-    free(ptr);
-}
+/* What slots -1 and 1 point to until a thread gets its own
+ * (_hybris_hook___get_tls_hooks). Threads made by glibc reach bionic libc
+ * without passing any hook: Android 17's gralloc has an __open_2 fail on
+ * Firefox's render thread, and storing errno through an empty slot 1 was a
+ * SIGSEGV. Shared by all such threads, so only as good as a scratch area. */
+static char bionic_tls_fallback[BIONIC_TLS_COMPAT_SIZE] __attribute__((aligned(16)));
+static char pthread_shadow_fallback[BIONIC_PTHREAD_SHADOW_SIZE] __attribute__((aligned(16)));
 
-static void _bionic_tls_key_init(void)
-{
-    pthread_key_create(&bionic_tls_cleanup_key, _bionic_tls_cleanup);
-}
-
+/* In the TLS image rather than set by code, so that every thread has the
+ * two pointers from its first instruction, also those already running when
+ * this library is dlopened: glibc copies the relocated image to them. */
+struct bionic_tls_head {
+    void *slot_bionic_tls;  /* -1 */
+    void *slot_dtv;         /*  0 */
+    void *slot_thread_id;   /*  1 */
+};
+_Static_assert(offsetof(struct bionic_tls_head, slot_bionic_tls) == BIONIC_TLS_PTR_OFFSET &&
+               offsetof(struct bionic_tls_head, slot_thread_id) == BIONIC_THREAD_ID_PTR_OFFSET,
+               "bionic TLS slots moved");
 static __attribute__((tls_model ("initial-exec"), aligned(16)))
-       __thread char tls_static_tls[BIONIC_STATIC_TLS_SIZE];
+       __thread union {
+           struct bionic_tls_head head;
+           char bytes[BIONIC_STATIC_TLS_SIZE];
+       } tls_static_area = { .head = { bionic_tls_fallback, NULL, pthread_shadow_fallback } };
+#define tls_static_tls tls_static_area.bytes
 /* Per-thread "how many promoted-TLS-module entries from the global
  * registry have been replayed into this thread's tls_static_tls".
  * Compared against g_promoted_tls.count on first bionic-side touch
@@ -2548,6 +2580,24 @@ static __attribute__((tls_model ("initial-exec")))
        __thread int  tls_module_init_count;
 
 #define bionic_tls_ptr (*(void**)(tls_static_tls + BIONIC_TLS_PTR_OFFSET))
+#define pthread_internal_shadow_ptr \
+    (*(void**)(tls_static_tls + BIONIC_THREAD_ID_PTR_OFFSET))
+
+/* Other keys' destructors may still run bionic code on this thread. */
+static void _bionic_tls_cleanup(void *ptr)
+{
+    if (bionic_tls_ptr == ptr)
+        bionic_tls_ptr = bionic_tls_fallback;
+    if (pthread_internal_shadow_ptr == ptr)
+        pthread_internal_shadow_ptr = pthread_shadow_fallback;
+    free(ptr);
+}
+
+static void _bionic_tls_key_init(void)
+{
+    pthread_key_create(&bionic_tls_cleanup_key, _bionic_tls_cleanup);
+    pthread_key_create(&pthread_shadow_cleanup_key, _bionic_tls_cleanup);
+}
 
 /* Registry of every TLS-using bionic .so the linker has promoted to a
  * static-TLS slot. linker_tls.cpp's promote_tls_module_to_static() calls
@@ -2669,8 +2719,21 @@ void *_hybris_hook___get_tls_hooks()
         }
         bionic_tls_ptr = btls;
 
+        /* slot 1 (TLS_SLOT_THREAD_ID) shadow: zero-init'd buffer the
+         * bionic libc syscall wrappers and __cxa_thread_* helpers
+         * dereference. See BIONIC_THREAD_ID_PTR_OFFSET above for the
+         * mechanism. Vendors whose code paths set errno (e.g. Pixel's
+         * mapper.pixel.so on Tensor G5) crash without this. */
+        void *pthread_shadow = calloc(1, BIONIC_PTHREAD_SHADOW_SIZE);
+        if (!pthread_shadow) {
+            fprintf(stderr, "HYBRIS: fatal: failed to allocate pthread_internal_t shadow\n");
+            abort();
+        }
+        pthread_internal_shadow_ptr = pthread_shadow;
+
         pthread_once(&bionic_tls_key_once, _bionic_tls_key_init);
         pthread_setspecific(bionic_tls_cleanup_key, btls);
+        pthread_setspecific(pthread_shadow_cleanup_key, pthread_shadow);
         tls_inited = 1;
     }
 
@@ -3530,6 +3593,7 @@ static struct _hook hooks_common[] = {
     HOOK_INDIRECT(versionsort),
     /* fcntl.h */
     HOOK_INDIRECT(open),
+    HOOK_INDIRECT(__open_2),
     HOOK_INDIRECT(__get_tls_hooks),
     HOOK_DIRECT_NO_DEBUG(sscanf),
     HOOK_DIRECT_NO_DEBUG(scanf),

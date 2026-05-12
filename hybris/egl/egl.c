@@ -467,7 +467,18 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config,
 }
 
 HYBRIS_IMPLEMENT_FUNCTION2(egl, EGLBoolean, eglDestroyContext, EGLDisplay, EGLContext);
-HYBRIS_IMPLEMENT_FUNCTION4(egl, EGLBoolean, eglMakeCurrent, EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+
+EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx)
+{
+	static EGLBoolean (*f)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) FP_ATTRIB = NULL;
+	HYBRIS_DLSYSM(egl, &f, "eglMakeCurrent");
+
+	/* This thread is going to draw: it gets bionic TLS of its own. */
+	_hybris_hook___get_tls_hooks();
+
+	return f(dpy, draw, read, ctx);
+}
+
 HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLContext, eglGetCurrentContext);
 HYBRIS_IMPLEMENT_FUNCTION1(egl, EGLSurface, eglGetCurrentSurface, EGLint);
 HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLDisplay, eglGetCurrentDisplay);
