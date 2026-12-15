@@ -140,8 +140,10 @@ static const wl_callback_listener callback_listener = {
 void freeWaylandDisplay(WaylandDisplay *wdpy)
 {
     int ret = 0;
-    // We still have the sync callback on flight, wait for it to arrive
-    while (ret == 0 && !wdpy->wlegl) {
+    // We still have the sync callback on flight, wait for it to arrive.
+    // A dispatch returns the number of events it handled, so only an
+    // error (-1) ends the wait.
+    while (ret >= 0 && !wdpy->wlegl) {
         ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
     }
     assert(ret >= 0);
@@ -239,11 +241,23 @@ static VkResult waylandws_vkCreateWaylandSurfaceKHR(VkInstance instance,
     wl_callback *cb = wl_display_sync(wdpy->wl_dpy_wrapper);
     wl_callback_add_listener(cb, &callback_listener, wdpy);
 
+    // The globals can arrive over several reads (they do when the client
+    // is busy), and a dispatch returns the number of events it handled:
+    // stopping at the first non-zero return left wlegl NULL, and the
+    // window crashed on its first present. Wait for the bind itself; if
+    // the global is missing, callback_done aborts.
     ret = 0;
-    while (ret == 0 && !wdpy->wlegl) {
+    while (ret >= 0 && !wdpy->wlegl) {
         ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
     }
-    assert(ret >= 0);
+    if (ret < 0 || !wdpy->wlegl) {
+        HYBRIS_ERROR("vkCreateWaylandSurfaceKHR: no android_wlegl (display error)");
+        wl_registry_destroy(wdpy->registry);
+        wl_proxy_wrapper_destroy(wdpy->wl_dpy_wrapper);
+        wl_event_queue_destroy(wdpy->queue);
+        delete wdpy;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     window = wl_egl_window_create(pCreateInfo->surface, 1, 1);
 

@@ -159,7 +159,7 @@ extern "C" void waylandws_Terminate(_EGLDisplay *dpy)
 		if (wdpy->init_count == 0) {
 			int ret = 0;
 			// We still have the sync callback on flight, wait for it to arrive
-			while (ret == 0 && !wdpy->wlegl) {
+			while (ret >= 0 && !wdpy->wlegl) {
 				ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
 			}
 			assert(ret >= 0);
@@ -241,8 +241,10 @@ extern "C" EGLNativeWindowType waylandws_CreateWindow(EGLNativeWindowType win, _
 
 	WaylandDisplay *wdpy = (WaylandDisplay *)display;
 
+	// A dispatch returns the number of events it handled and the globals
+	// can arrive over several reads: only an error ends the wait.
 	int ret = 0;
-	while (ret == 0 && !wdpy->wlegl) {
+	while (ret >= 0 && !wdpy->wlegl) {
 		ret = wl_display_dispatch_queue(wdpy->wl_dpy, wdpy->queue);
 	}
 	assert(ret >= 0);
