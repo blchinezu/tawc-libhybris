@@ -71,6 +71,32 @@ void WaylandNativeWindow::destroyWlEGLWindow()
     wl_egl_window_destroy(m_window);
 }
 
+// Android's Vulkan disconnects the window before it builds a swapchain on a
+// surface that already had one (a resize), and then dequeues a full set of
+// buffers. A real BufferQueue forgets every buffer on disconnect. Do the
+// same: otherwise the buffer the compositor still shows stays in the list,
+// never comes back (nothing replaces it until we present again), and the
+// swapchain's last dequeue waits for it forever.
+void WaylandNativeWindow::apiDisconnect()
+{
+    lock();
+    std::list<WaylandNativeWindowBuffer *>::iterator it = m_bufList.begin();
+    for (; it != m_bufList.end(); ++it) {
+        bool shown = false;
+        std::list<WaylandNativeWindowBuffer *>::iterator f = fronted.begin();
+        for (; f != fronted.end(); ++f)
+            if (*f == *it)
+                shown = true;
+        // A shown buffer keeps its wl_buffer until the compositor releases
+        // it; releaseBuffer() then drops it.
+        if (!shown)
+            destroyBuffer(*it);
+    }
+    m_bufList.clear();
+    m_freeBufs = 0;
+    unlock();
+}
+
 int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd){
     HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer", "");
 

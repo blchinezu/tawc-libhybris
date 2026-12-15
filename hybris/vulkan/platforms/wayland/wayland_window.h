@@ -80,6 +80,7 @@ protected:
     virtual int setBuffersFormat(int format);
     virtual int setBuffersDimensions(int width, int height);
     virtual int setBufferCount(int cnt);
+    virtual void apiDisconnect();
 
 private:
     WaylandNativeWindowBuffer *addBuffer();
