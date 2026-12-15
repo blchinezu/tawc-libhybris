@@ -199,6 +199,22 @@ WaylandNativeWindow::WaylandNativeWindow(struct wl_egl_window *window,
 
 WaylandNativeWindow::~WaylandNativeWindow()
 {
+    // Buffers orphaned by apiDisconnect() that the compositor never released.
+    std::list<WaylandNativeWindowBuffer *>::iterator f = fronted.begin();
+    for (; f != fronted.end(); ++f) {
+        bool listed = false;
+        std::list<WaylandNativeWindowBuffer *>::iterator it = m_bufList.begin();
+        for (; it != m_bufList.end(); ++it)
+            if (*it == *f)
+                listed = true;
+        if (listed)
+            continue;
+        if ((*f)->wlbuffer)
+            wl_buffer_destroy((*f)->wlbuffer);
+        (*f)->wlbuffer = NULL;
+        (*f)->common.decRef(&(*f)->common);
+    }
+    fronted.clear();
     destroyBuffers();
     if (frame_callback)
         wl_callback_destroy(frame_callback);
@@ -264,7 +280,18 @@ void WaylandNativeWindow::releaseBuffer(struct wl_buffer *buffer)
         if ((*it) == wnb)
             break;
     }
-    assert(it != m_bufList.end());
+    if (it == m_bufList.end()) {
+        // Orphaned by apiDisconnect() while the compositor still showed it.
+        if (wnb->wlbuffer)
+            wl_buffer_destroy(wnb->wlbuffer);
+        wnb->wlbuffer = NULL;
+        if (wnb->acquire_fence >= 0) {
+            close(wnb->acquire_fence);
+            wnb->acquire_fence = -1;
+        }
+        wnb->common.decRef(&wnb->common);
+        return;
+    }
     HYBRIS_TRACE_BEGIN("wayland-platform", "releaseBuffer", "-%p", wnb);
     wnb->busy = 0;
 
