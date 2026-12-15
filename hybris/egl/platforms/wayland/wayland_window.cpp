@@ -207,6 +207,13 @@ void WaylandNativeWindow::drainOneQueuedBufferLocked()
     }
 
     wl_surface_attach(wl_surface_wrapper, wnb->wlbuffer, 0, 0);
+    if (wnb->acquire_fence >= 0) {
+        // libwayland sends a dup; the compositor waits on it.
+        android_wlegl_set_acquire_fence(m_android_wlegl, wl_surface_wrapper,
+                                        wnb->acquire_fence);
+        close(wnb->acquire_fence);
+        wnb->acquire_fence = -1;
+    }
     m_window->attached_width = wnb->width;
     m_window->attached_height = wnb->height;
     fronted.push_back(wnb);
@@ -257,6 +264,17 @@ int WaylandNativeWindow::queueBuffer(BaseNativeWindowBuffer* buffer, int fenceFd
     }
 
 #if ANDROID_VERSION_MAJOR>=4 && ANDROID_VERSION_MINOR>=2 || ANDROID_VERSION_MAJOR>=5
+    /* A compositor that takes the fence (android_wlegl v3) waits for the
+     * GPU itself, so this thread can start the next frame while the GPU
+     * finishes this one. Otherwise wait here: the compositor can't. */
+    if (fenceFd >= 0 && m_android_wlegl &&
+        wl_proxy_get_version((struct wl_proxy *) m_android_wlegl) >= 3)
+    {
+        if (wnb->acquire_fence >= 0)
+            close(wnb->acquire_fence);
+        wnb->acquire_fence = fenceFd;
+        fenceFd = -1;
+    }
     HYBRIS_TRACE_BEGIN("wayland-platform", "queueBuffer_waiting_for_fence", "-%p", wnb);
     if (fenceFd >= 0)
     {
