@@ -84,7 +84,7 @@ static void registry_handle_global(void *data, wl_registry *registry, uint32_t n
 	WaylandDisplay *dpy = (WaylandDisplay *)data;
 
 	if (strcmp(interface, "android_wlegl") == 0) {
-		dpy->wlegl = static_cast<struct android_wlegl *>(wl_registry_bind(registry, name, &android_wlegl_interface, std::min(2u, version)));
+		dpy->wlegl = static_cast<struct android_wlegl *>(wl_registry_bind(registry, name, &android_wlegl_interface, std::min(3u, version)));
 	}
 }
 
@@ -199,7 +199,7 @@ static void foreign_registry_handle_global(void *data, wl_registry *registry, ui
 	android_wlegl **wlegl = (android_wlegl **)data;
 
 	if (strcmp(interface, "android_wlegl") == 0 && !*wlegl) {
-		*wlegl = static_cast<struct android_wlegl *>(wl_registry_bind(registry, name, &android_wlegl_interface, std::min(2u, version)));
+		*wlegl = static_cast<struct android_wlegl *>(wl_registry_bind(registry, name, &android_wlegl_interface, std::min(3u, version)));
 	}
 }
 

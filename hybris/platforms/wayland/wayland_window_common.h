@@ -65,6 +65,9 @@ public:
     struct wl_buffer *wlbuffer;
     int busy;
     int youngest;
+    // GPU-completion fence of the queued content, handed to the
+    // compositor with the attach (android_wlegl v3); -1 = none.
+    int acquire_fence = -1;
     ANativeWindowBuffer *other;
     struct wl_callback *creation_callback;
 
