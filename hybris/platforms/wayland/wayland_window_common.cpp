@@ -447,6 +447,10 @@ void WaylandNativeWindow::destroyBuffer(WaylandNativeWindowBuffer* wnb)
     if (wnb->wlbuffer)
         wl_buffer_destroy(wnb->wlbuffer);
     wnb->wlbuffer = NULL;
+    if (wnb->acquire_fence >= 0) {
+        close(wnb->acquire_fence);
+        wnb->acquire_fence = -1;
+    }
     wnb->common.decRef(&wnb->common);
     m_freeBufs--;
 }
