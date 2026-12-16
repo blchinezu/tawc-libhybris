@@ -199,6 +199,16 @@ WaylandNativeWindow::WaylandNativeWindow(struct wl_egl_window *window,
 
 WaylandNativeWindow::~WaylandNativeWindow()
 {
+    // Let buffers still being created finish while the bookkeeping is whole.
+    // destroyBuffer() waits for them too, but by then fronted is gone, and
+    // the same dispatch can deliver a wl_buffer.release for a fronted buffer.
+    for (std::list<WaylandNativeWindowBuffer *>::iterator b = m_bufList.begin();
+         b != m_bufList.end(); ++b) {
+        int ret = 0;
+        while (ret != -1 && (*b)->creation_callback)
+            ret = wl_display_dispatch_queue(m_display, wl_queue);
+    }
+
     // Buffers orphaned by apiDisconnect() that the compositor never released.
     std::list<WaylandNativeWindowBuffer *>::iterator f = fronted.begin();
     for (; f != fronted.end(); ++f) {
