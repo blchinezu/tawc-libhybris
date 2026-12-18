@@ -38,6 +38,9 @@
 #include <hybris/common/binding.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <system/window.h>
 #include "logging.h"
@@ -160,6 +163,16 @@ void _addMapping(struct _EGLDisplay *display_id)
 	}
 }
 
+static void _replaceMapping(struct _EGLDisplay *old, struct _EGLDisplay *display_id)
+{
+	int i;
+	for (i = 0; i < _EGL_MAX_DISPLAYS; i++)
+	{
+		if (_displayMappings[i] == old)
+			_displayMappings[i] = display_id;
+	}
+}
+
 struct _EGLDisplay *hybris_egl_display_get_mapping(EGLDisplay display)
 {
 	int i;
@@ -206,6 +219,76 @@ static const char * _defaultEglPlatform()
 		egl_platform = DEFAULT_EGL_PLATFORM;
 
 	return egl_platform;
+}
+
+/* The loaded ws is the X11 one (a process only ever loads one). */
+static int _ws_is_x11 = 0;
+/* The X11 connection behind the mapped display, and whether the client
+ * called eglTerminate() on it since. */
+static void *_x11_display = NULL;
+static int _x11_terminated = 0;
+
+/* From libhybris-common: the calling thread's bionic thread pointer. */
+extern void *_hybris_hook___get_tls_hooks(void);
+
+/* Mali's libGLES_meow.so reads this much past the thread pointer. */
+#define DRIVER_TLS_SCAN 0xc00
+#define DRIVER_LOAD_STACK (1024 * 1024)
+#define DRIVER_LOAD_TAIL (64 * 1024)
+
+static int _tls_tail_is_readable(void)
+{
+	const char *tp = _hybris_hook___get_tls_hooks();
+	int fds[2];
+	if (pipe(fds) != 0)
+		return 1;
+	/* An unreadable part is a short write or EFAULT, not a SIGSEGV. */
+	ssize_t n = write(fds[1], tp, DRIVER_TLS_SCAN);
+	close(fds[0]);
+	close(fds[1]);
+	return n == DRIVER_TLS_SCAN;
+}
+
+static void *_load_driver_thread(void *result)
+{
+	*(EGLDisplay *) result = (*_eglGetDisplay)(EGL_DEFAULT_DISPLAY);
+	return NULL;
+}
+
+/*
+ * The first eglGetDisplay() loads the GPU driver. A constructor of the Mali
+ * one looks for a bionic pthread key's slot by reading 3 KB up from the
+ * thread pointer. bionic keeps its keys there; glibc keeps them elsewhere,
+ * so the driver finds nothing and falls back to pthread_getspecific(). But
+ * a glibc thread's TLS ends at the top of its stack mapping, so the read
+ * hits the next stack's guard page (VLC loads EGL from its decoder thread).
+ * Load it from a thread that has zeroed memory there. The mapping stays:
+ * the driver may remember addresses in it.
+ */
+static EGLDisplay _getAndroidDisplay(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static int loaded = 0;
+	EGLDisplay display = EGL_NO_DISPLAY;
+
+	pthread_mutex_lock(&lock);
+	if (!loaded && !_tls_tail_is_readable()) {
+		pthread_attr_t attr;
+		pthread_t thread;
+		void *mem = mmap(NULL, DRIVER_LOAD_STACK + DRIVER_LOAD_TAIL,
+				 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mem != MAP_FAILED && pthread_attr_init(&attr) == 0) {
+			if (pthread_attr_setstack(&attr, mem, DRIVER_LOAD_STACK) == 0 &&
+			    pthread_create(&thread, &attr, _load_driver_thread, &display) == 0)
+				pthread_join(thread, NULL);
+			pthread_attr_destroy(&attr);
+		}
+	}
+	if (display == EGL_NO_DISPLAY)
+		display = (*_eglGetDisplay)(EGL_DEFAULT_DISPLAY);
+	loaded = 1;
+	pthread_mutex_unlock(&lock);
+	return display;
 }
 
 #ifndef WANT_GLVND
@@ -259,22 +342,37 @@ EGLDisplay __eglHybrisGetPlatformDisplayCommon(EGLenum platform,
 		return EGL_NO_DISPLAY;
 	}
 
-	EGLNativeDisplayType real_display;
+	_ws_is_x11 = strcmp(hybris_ws, "x11") == 0;
 
-	real_display = (*_eglGetDisplay)(EGL_DEFAULT_DISPLAY);
+	EGLDisplay real_display = _getAndroidDisplay();
 	if (real_display == EGL_NO_DISPLAY)
 	{
 		return EGL_NO_DISPLAY;
 	}
 
 	struct _EGLDisplay *dpy = hybris_egl_display_get_mapping(real_display);
-	if (!dpy) {
+	/* There is one Android display for every X11 connection, and a client may
+	 * close one and come back with another (VLC does, trying OpenGL before
+	 * GLES). The same address can be a new connection too. */
+	int reconnect = dpy && _ws_is_x11 && display_id &&
+			(_x11_terminated || display_id != _x11_display);
+	if (!dpy || reconnect) {
+		struct _EGLDisplay *old = dpy;
 		dpy = ws_GetDisplay(display_id);
 		if (!dpy) {
 			return EGL_NO_DISPLAY;
 		}
 		dpy->dpy = real_display;
-		_addMapping(dpy);
+		if (old) {
+			_replaceMapping(old, dpy);
+			/* Not terminated: windows on the other connection may use it. */
+			if (_x11_terminated)
+				ws_releaseDisplay(old);
+		} else {
+			_addMapping(dpy);
+		}
+		_x11_display = display_id;
+		_x11_terminated = 0;
 	}
 
 	return real_display;
@@ -313,6 +411,7 @@ EGLBoolean eglTerminate(EGLDisplay dpy)
 
 	struct _EGLDisplay *display = hybris_egl_display_get_mapping(dpy);
 	ws_Terminate(display);
+	_x11_terminated = 1;
 	return (*_eglTerminate)(dpy);
 }
 
@@ -326,6 +425,9 @@ const char * eglQueryString(EGLDisplay dpy, EGLint name)
 		static char eglextensionsbuf[2048];
 		snprintf(eglextensionsbuf, 2046, "%s %s", ret,
 			"EGL_EXT_client_extensions EGL_EXT_platform_wayland EGL_KHR_platform_wayland"
+#ifdef WANT_X11
+			" EGL_EXT_platform_x11 EGL_KHR_platform_x11"
+#endif
 		);
 		ret = eglextensionsbuf;
 		return ret;
@@ -378,10 +480,23 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
 	HYBRIS_TRACE_END("hybris-egl", "eglCreateWindowSurface", "");
 	return result;
 }
+/*
+ * The platform variants take a pointer to the X11 window id, where
+ * eglCreateWindowSurface() takes the id itself. For the other platforms both
+ * take the same pointer. Ids are 32 bits wide, and some clients point to a
+ * uint32_t (VLC), so don't read a whole Window.
+ */
+static EGLNativeWindowType _platformWindow(void *native_window)
+{
+	if (_ws_is_x11 && native_window)
+		return (EGLNativeWindowType) (uintptr_t) *(const uint32_t *) native_window;
+	return (EGLNativeWindowType) (uintptr_t) native_window;
+}
+
 EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig config,
 		void *native_window, const EGLAttrib *attrib_list)
 {
-	return eglCreateWindowSurface(dpy, config, (uintptr_t) native_window, (const EGLint *) attrib_list);
+	return eglCreateWindowSurface(dpy, config, _platformWindow(native_window), (const EGLint *) attrib_list);
 }
 
 EGLSurface eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig config,
@@ -399,16 +514,7 @@ EGLSurface eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig config,
 static EGLSurface _my_eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig config,
 		void *native_window, const EGLint *attrib_list)
 {
-	/*
-	 * TODO: Convert type of parameters here if semantics for native_window
-	 * differs from EGLNativeWindowType. Both Android(-based) platform and
-	 * Wayland platform doesn't have this problem (they both accept a pointer).
-	 * However, a patch for X11 exists, and for X11 platform you pass a pointer
-	 * to Window in this function, but the Window itself (which is an XID) as
-	 * EGLNativeWindowType. The patch probably have to patch this function.
-	 */
-
-	return eglCreateWindowSurface(dpy, config, (uintptr_t) native_window, attrib_list);
+	return eglCreateWindowSurface(dpy, config, _platformWindow(native_window), attrib_list);
 }
 
 HYBRIS_IMPLEMENT_FUNCTION3(egl, EGLSurface, eglCreatePbufferSurface, EGLDisplay, EGLConfig, const EGLint *);
