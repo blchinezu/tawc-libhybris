@@ -32,8 +32,10 @@ extern "C" {
 /* Shared with xcb_send_request_with_fds and
  * xcb_register_for_special_xge; libxcb resolves the major opcode by
  * name at runtime and caches it per xcb_extension_t. One object for
- * the whole plugin (eglplatform_x11.cpp uses it too) so libxcb only
- * caches the extension data once. */
+ * every consumer in this module (eglplatform_x11.cpp / the Vulkan
+ * platform helper) so libxcb only caches the extension data once. Hidden
+ * so an EGL and a Vulkan copy in one process cannot interpose. */
+__attribute__((visibility("hidden")))
 xcb_extension_t tawc_dri_ext = { TAWC_DRI_NAME, 0 };
 
 X11NativeWindowBuffer::X11NativeWindowBuffer(unsigned int w,
@@ -67,12 +69,16 @@ X11NativeWindow::X11NativeWindow(xcb_connection_t *conn,
                                  uint8_t tawc_dri_opcode,
                                  unsigned int w,
                                  unsigned int h,
-                                 bool server_v03)
+                                 bool server_v03,
+                                 enum X11WindowMode mode)
     : m_conn(conn)
     , m_xwin(xwin)
     , m_tawc_dri_opcode(tawc_dri_opcode)
     , m_width(w ? w : 1)
     , m_height(h ? h : 1)
+    , m_window_width(w ? w : 1)
+    , m_window_height(h ? h : 1)
+    , m_mode(mode)
     , m_format(HAL_PIXEL_FORMAT_RGBA_8888)
     , m_usage(GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE)
     , m_swap_interval(1)
@@ -157,11 +163,17 @@ void X11NativeWindow::handleSpecialEvent(void *generic_event)
         tawc_dri_configure_notify_event *cn =
             (tawc_dri_configure_notify_event *)generic_event;
         if (cn->width && cn->height) {
-            m_width  = (int)cn->width;
-            m_height = (int)cn->height;
-            /* dequeueBuffer's dimension-mismatch check reallocates
-             * lazily; presentBuffer sends per-buffer dims, so the
-             * whole downstream pipe follows automatically. */
+            m_window_width  = (int)cn->width;
+            m_window_height = (int)cn->height;
+            /* EGL: the swapchain is the X window, so the pool follows.
+             * Vulkan: the driver owns the swapchain extent (it calls
+             * perform(SET_BUFFERS_DIMENSIONS)); leave the pool alone and
+             * let the client recreate its swapchain, which then reports
+             * the new size through queryWindowSize(). */
+            if (m_mode == X11_WINDOW_EGL) {
+                m_width  = m_window_width;
+                m_height = m_window_height;
+            }
         }
         break;
     }
@@ -230,8 +242,14 @@ void X11NativeWindow::unlock() { pthread_mutex_unlock(&m_mutex); }
 unsigned int X11NativeWindow::width()         const { return m_width;  }
 unsigned int X11NativeWindow::height()        const { return m_height; }
 unsigned int X11NativeWindow::format()        const { return m_format; }
-unsigned int X11NativeWindow::defaultWidth()  const { return m_width;  }
-unsigned int X11NativeWindow::defaultHeight() const { return m_height; }
+unsigned int X11NativeWindow::defaultWidth()  const
+{
+    return m_mode == X11_WINDOW_VULKAN ? m_window_width : m_width;
+}
+unsigned int X11NativeWindow::defaultHeight() const
+{
+    return m_mode == X11_WINDOW_VULKAN ? m_window_height : m_height;
+}
 unsigned int X11NativeWindow::queueLength()   const { return 1; }
 unsigned int X11NativeWindow::transformHint() const { return 0; }
 unsigned int X11NativeWindow::getUsage()      const { return m_usage; }
@@ -285,6 +303,104 @@ void X11NativeWindow::resize(unsigned int w, unsigned int h)
     unlock();
 }
 
+/* Authoritative X-window size for Vulkan surface capabilities. The X
+ * server owns the geometry; TAWC-DRI ConfigureNotify events can be
+ * queued but are only drained in dequeueBuffer, so drain and then ask
+ * the server directly. Falls back to the cached size on error. */
+void X11NativeWindow::queryWindowSize(unsigned int *width,
+                                      unsigned int *height)
+{
+    lock();
+    if (m_events_enabled)
+        drainSpecialEvents();
+    if (m_conn && !xcb_connection_has_error(m_conn)) {
+        xcb_get_geometry_reply_t *gg =
+            xcb_get_geometry_reply(m_conn,
+                                   xcb_get_geometry(m_conn, m_xwin), NULL);
+        if (gg) {
+            if (gg->width && gg->height) {
+                m_window_width = (int)gg->width;
+                m_window_height = (int)gg->height;
+            }
+            free(gg);
+        }
+    }
+    int w = m_window_width;
+    int h = m_window_height;
+    unlock();
+    if (width)  *width  = (unsigned int)(w > 0 ? w : 1);
+    if (height) *height = (unsigned int)(h > 0 ? h : 1);
+}
+
+bool X11NativeWindow::waitForConfiguredSize(unsigned int base_w,
+                                            unsigned int base_h,
+                                            int first_ms, int limit_ms)
+{
+    if (m_mode != X11_WINDOW_VULKAN || !m_events_enabled || !m_conn)
+        return false;
+    if (first_ms <= 0)
+        return false;
+
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    bool saw_change = false;
+    int last_w = (int)base_w;
+    int last_h = (int)base_h;
+    /* The Activity's first SurfaceView size can still include the system
+     * bars, so a second configure to the final size follows within a few
+     * frames. Return only once the size has stopped changing for a
+     * moment, or the time is up. */
+    const long settle_ms = 120;
+    long last_change_ms = -1;
+    int prev_w = last_w;
+    int prev_h = last_h;
+    for (;;) {
+        lock();
+        drainSpecialEvents();
+        last_w = m_window_width;
+        last_h = m_window_height;
+        unlock();
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed_ms = (now.tv_sec - t0.tv_sec) * 1000 +
+                          (now.tv_nsec - t0.tv_nsec) / 1000000;
+        if (last_w != prev_w || last_h != prev_h) {
+            prev_w = last_w;
+            prev_h = last_h;
+            if ((unsigned)last_w != base_w || (unsigned)last_h != base_h) {
+                saw_change = true;
+                last_change_ms = elapsed_ms;
+            }
+        }
+        if (saw_change && elapsed_ms - last_change_ms >= settle_ms)
+            break;
+        if (xcb_connection_has_error(m_conn))
+            break;
+        long left_ms = (saw_change ? limit_ms : first_ms) - elapsed_ms;
+        if (left_ms <= 0)
+            break;
+        long slice_ms = left_ms;
+        if (slice_ms > 10)
+            slice_ms = 10;
+        /* Same short-slice reasoning as dequeueBuffer: another thread
+         * may own the socket read and queue our event internally. */
+        struct pollfd pfd;
+        pfd.fd = xcb_get_file_descriptor(m_conn);
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, (int)slice_ms) < 0 && errno != EINTR)
+            break;
+    }
+    if (saw_change) {
+        HYBRIS_INFO("x11-platform: window configured to %dx%d before "
+                    "surface creation", last_w, last_h);
+    } else {
+        HYBRIS_INFO("x11-platform: no configure within %d ms (geometry "
+                    "%dx%d)", first_ms, last_w, last_h);
+    }
+    return saw_change;
+}
+
 int X11NativeWindow::setUsage(uint64_t usg)
 {
     usg |= GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE;
@@ -320,15 +436,32 @@ void X11NativeWindow::destroyBuffers()
 
 int X11NativeWindow::setBufferCount(int cnt)
 {
+    if (cnt < 0)
+        cnt = 0;
     if ((int)m_bufList.size() == cnt)
         return NO_ERROR;
     lock();
-    if ((int)m_bufList.size() > cnt) {
-        auto it = m_bufList.begin();
-        for (int i = 0; i <= (int)m_bufList.size() - cnt; ++i) {
-            destroyBuffer(*it);
-            ++it;
-            m_bufList.pop_front();
+    int excess = (int)m_bufList.size() - cnt;
+    if (excess > 0) {
+        bool warned = false;
+        for (auto it = m_bufList.begin();
+             it != m_bufList.end() && excess > 0; ) {
+            X11NativeWindowBuffer *b = *it;
+            /* Never destroy a buffer the driver holds or that is still
+             * with the compositor: a live Vulkan swapchain can shrink
+             * the pool while images are outstanding. */
+            if (b->busy) {
+                if (!warned) {
+                    HYBRIS_WARN("x11-platform: setBufferCount(%d) leaving "
+                                "busy buffer(s) alive", cnt);
+                    warned = true;
+                }
+                ++it;
+                continue;
+            }
+            destroyBuffer(b);
+            it = m_bufList.erase(it);
+            --excess;
         }
     } else {
         for (int i = (int)m_bufList.size(); i < cnt; ++i)
@@ -336,6 +469,22 @@ int X11NativeWindow::setBufferCount(int cnt)
     }
     unlock();
     return NO_ERROR;
+}
+
+/* Android's Vulkan disconnects the window before it builds a swapchain on
+ * a surface that already had one (a resize), then dequeues a full set of
+ * buffers. A real BufferQueue forgets every buffer on disconnect; do the
+ * same, as the Wayland window does. Otherwise the images the old swapchain
+ * still holds and the buffer the X server shows stay busy, the last dequeue
+ * fails with EAGAIN, and Chromium restarts its GPU process on every resize.
+ * The old swapchain keeps its own references to its images, the X server
+ * its own copy of a shown buffer's fds, and a late BufferRelease matches no
+ * buffer in the list. */
+void X11NativeWindow::apiDisconnect()
+{
+    lock();
+    destroyBuffers();
+    unlock();
 }
 
 int X11NativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd)
@@ -398,8 +547,13 @@ int X11NativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd
         for (; it != m_bufList.end() && (*it)->busy; ++it) {}
     }
     if (it == m_bufList.end()) {
+        /* No free buffer even after the release wait/force-free. Never
+         * return success with an untouched out-param; the driver would
+         * dereference whatever it had. */
+        if (buffer) *buffer = NULL;
+        if (fenceFd) *fenceFd = -1;
         unlock();
-        return NO_ERROR;
+        return -EAGAIN;
     }
 
     X11NativeWindowBuffer *wnb = *it;
@@ -444,7 +598,7 @@ int X11NativeWindow::cancelBuffer(BaseNativeWindowBuffer *buffer, int fenceFd)
     return 0;
 }
 
-void X11NativeWindow::prepareSwap(EGLint *, EGLint)
+void X11NativeWindow::prepareSwap(int *, int)
 {
     /* TAWC-DRI doesn't carry damage rects today; the X server presents
      * full-buffer attaches. Hook reserved for parity with the wayland
