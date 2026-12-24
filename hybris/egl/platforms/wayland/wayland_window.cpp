@@ -59,13 +59,21 @@ static void
 wayland_frame_callback(void *data, struct wl_callback *callback, uint32_t time)
 {
     WaylandNativeWindow *surface = static_cast<WaylandNativeWindow *>(data);
-    surface->frame();
+    surface->callbackDone(callback);
     wl_callback_destroy(callback);
 }
 
 static const struct wl_callback_listener frame_listener = {
     wayland_frame_callback
 };
+
+void WaylandNativeWindow::callbackDone(struct wl_callback *callback)
+{
+    if (callback == next_callback)
+        next_callback = NULL;
+    else
+        frame();
+}
 
 int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd){
     HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer", "");
@@ -105,11 +113,15 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
 
     }
     if (it==m_bufList.end()) {
+        /* The count was wrong: the next call waits for a release. */
+        m_freeBufs = 0;
+        *buffer = NULL;
+        *fenceFd = -1;
         unlock();
         HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer_no_free_buffers", "");
         HYBRIS_TRACE_END("wayland-platform", "dequeueBuffer_no_free_buffers", "");
         TRACE("%p: no free buffers", buffer);
-        return NO_ERROR;
+        return -EAGAIN;
     }
 
     wnb = *it;
@@ -131,7 +143,7 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
 
     wnb->busy = 1;
     *buffer = wnb;
-    queue.push_back(wnb);
+    *fenceFd = -1;
     --m_freeBufs;
 
     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
@@ -148,6 +160,8 @@ void WaylandNativeWindow::prepareSwap(EGLint *damage_rects, EGLint damage_n_rect
     lock();
     m_damage_rects = damage_rects;
     m_damage_n_rects = damage_n_rects;
+    m_in_swap = true;
+    m_sync_sent = false;
     unlock();
 }
 
@@ -155,7 +169,14 @@ void WaylandNativeWindow::finishSwap()
 {
     int ret = 0;
     lock();
+    m_in_swap = false;
+    /* The app's memory, not ours after this. */
+    m_damage_rects = NULL;
+    m_damage_n_rects = 0;
     if (!m_window) {
+        if (next_callback)
+            wl_callback_destroy(next_callback);
+        next_callback = NULL;
         unlock();
         return;
     }
@@ -168,19 +189,27 @@ void WaylandNativeWindow::finishSwap()
     }
     if (ret < 0) {
         HYBRIS_TRACE_END("wayland-platform", "queueBuffer_wait_for_frame_callback", "");
+        if (next_callback)
+            wl_callback_destroy(next_callback);
+        next_callback = NULL;
         unlock();
         return;
     }
 
+    this->frame_callback = next_callback;
+    next_callback = NULL;
+
     if (m_swap_interval > 0) {
+        /* A commit of its own, after the wait above: with the picture,
+         * which is sent before that wait, two pictures would go into one
+         * refresh. Waiting for the picture's own callback instead can wait
+         * forever, for a hidden window or a synchronized subsurface. */
         this->frame_callback = wl_surface_frame(wl_surface_wrapper);
         wl_callback_add_listener(this->frame_callback, &frame_listener, this);
-    }
-
-    drainOneQueuedBufferLocked();
-    wl_surface_commit(wl_surface_wrapper);
-
-    if (this->frame_callback == NULL) {
+        wl_surface_commit(wl_surface_wrapper);
+    } else if (!m_sync_sent) {
+        /* The driver queued no picture in this swap. */
+        wl_surface_commit(wl_surface_wrapper);
         this->frame_callback = wl_display_sync(wl_dpy_wrapper);
         wl_callback_add_listener(this->frame_callback, &frame_listener, this);
     }
@@ -191,13 +220,9 @@ void WaylandNativeWindow::finishSwap()
 
 static int debugenvchecked = 0;
 
-void WaylandNativeWindow::drainOneQueuedBufferLocked()
+void WaylandNativeWindow::attachBufferLocked(WaylandNativeWindowBuffer *wnb)
 {
     if (!m_window) return;
-    if (queue.empty()) return;
-
-    WaylandNativeWindowBuffer *wnb = queue.front();
-    queue.pop_front();
     assert(wnb->busy == 1);
 
     if (!wnb->wlbuffer) {
@@ -235,6 +260,14 @@ void WaylandNativeWindow::drainOneQueuedBufferLocked()
     }
 
     wl_surface_commit(wl_surface_wrapper);
+    if (m_in_swap && m_swap_interval == 0 && !m_sync_sent) {
+        /* finishSwap() of the next swap waits for the answer, so that the
+         * compositor gets to handle this picture and release the last. In
+         * the same flush: the compositor wakes up once per picture. */
+        next_callback = wl_display_sync(wl_dpy_wrapper);
+        wl_callback_add_listener(next_callback, &frame_listener, this);
+        m_sync_sent = true;
+    }
     wl_display_flush(m_display);
 
     m_damage_rects = NULL;
@@ -284,7 +317,7 @@ int WaylandNativeWindow::queueBuffer(BaseNativeWindowBuffer* buffer, int fenceFd
     HYBRIS_TRACE_END("wayland-platform", "queueBuffer_waiting_for_fence", "-%p", wnb);
 #endif
 
-    drainOneQueuedBufferLocked();
+    attachBufferLocked(wnb);
 
     HYBRIS_TRACE_COUNTER("wayland-platform", "fronted.size", "%i", fronted.size());
     HYBRIS_TRACE_END("wayland-platform", "queueBuffer", "-%p", wnb);
