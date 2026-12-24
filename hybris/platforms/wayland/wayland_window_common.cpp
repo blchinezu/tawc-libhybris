@@ -368,6 +368,10 @@ int WaylandNativeWindow::cancelBuffer(BaseNativeWindowBuffer* buffer, int fenceF
     lock();
     HYBRIS_TRACE_BEGIN("wayland-platform", "cancelBuffer", "-%p", wnb);
 
+    /* Ours to close, and nothing is shown that would have to wait. */
+    if (fenceFd >= 0)
+        close(fenceFd);
+
     /* Check first that it really is our buffer */
     for (it = m_bufList.begin(); it != m_bufList.end(); ++it)
     {
@@ -527,19 +531,21 @@ WaylandNativeWindowBuffer *WaylandNativeWindow::addBuffer() {
 int WaylandNativeWindow::setBufferCount(int cnt) {
     TRACE("cnt:%d", cnt);
 
-    if ((int)m_bufList.size() == cnt)
-        return NO_ERROR;
-
     lock();
 
-    if ((int)m_bufList.size() > cnt) {
-        /* Decreasing buffer count, remove from beginning */
+    int excess = (int)m_bufList.size() - cnt;
+    if (excess > 0) {
+        /* Decreasing buffer count, remove from beginning. Not the ones the
+         * driver draws into or the compositor shows: they stay. */
         std::list<WaylandNativeWindowBuffer*>::iterator it = m_bufList.begin();
-        for (int i = 0; i <= (int)m_bufList.size() - cnt; i++ )
-        {
+        while (it != m_bufList.end() && excess > 0) {
+            if ((*it)->busy) {
+                ++it;
+                continue;
+            }
             destroyBuffer(*it);
-            ++it;
-            m_bufList.pop_front();
+            it = m_bufList.erase(it);
+            --excess;
         }
 
     } else {
