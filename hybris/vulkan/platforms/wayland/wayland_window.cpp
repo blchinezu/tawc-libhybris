@@ -135,13 +135,15 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
 
     }
     if (it==m_bufList.end()) {
+        /* The count was wrong: the next call waits for a release. */
+        m_freeBufs = 0;
         *buffer = 0;
         *fenceFd = -1;
         unlock();
         HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer_no_free_buffers", "");
         HYBRIS_TRACE_END("wayland-platform", "dequeueBuffer_no_free_buffers", "");
         TRACE("%p: no free buffers", buffer);
-        return NO_ERROR;
+        return -EAGAIN;
     }
 
     wnb = *it;
