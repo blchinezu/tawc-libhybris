@@ -40,7 +40,6 @@ extern "C" {
 }
 
 #include <list>
-#include <deque>
 
 class WaylandNativeWindow : public EGLBaseNativeWindow {
 public:
@@ -50,9 +49,10 @@ public:
     void lock();
     void unlock();
     void frame();
+    void callbackDone(struct wl_callback *callback);
     void resize(unsigned int width, unsigned int height);
     void releaseBuffer(struct wl_buffer *buffer);
-    void drainOneQueuedBufferLocked();
+    void attachBufferLocked(WaylandNativeWindowBuffer *wnb);
 
     virtual int setSwapInterval(int interval);
     void prepareSwap(EGLint *damage_rects, EGLint damage_n_rects);
@@ -94,7 +94,6 @@ private:
 
     std::list<WaylandNativeWindowBuffer *> m_bufList;
     std::list<WaylandNativeWindowBuffer *> fronted;
-    std::deque<WaylandNativeWindowBuffer *> queue;
     struct wl_egl_window *m_window;
     struct wl_display *m_display;
     int m_width;
@@ -110,6 +109,12 @@ private:
     int m_freeBufs;
     EGLint *m_damage_rects, m_damage_n_rects;
     struct wl_callback *frame_callback;
+    // Between prepareSwap() and finishSwap(). With swap interval 0 the
+    // picture of that swap takes its throttling wl_display.sync along, in
+    // next_callback, NULL again once answered.
+    bool m_in_swap = false;
+    bool m_sync_sent = false;
+    struct wl_callback *next_callback = NULL;
     int m_swap_interval;
     struct wl_display *wl_dpy_wrapper;
     struct wl_surface *wl_surface_wrapper;
