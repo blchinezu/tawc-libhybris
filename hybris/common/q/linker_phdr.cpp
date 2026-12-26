@@ -620,6 +620,40 @@ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
   return true;
 }
 
+// hybris: the library's GNU build ID, once its segments are mapped.
+const void* ElfReader::FindBuildId(size_t* size) const {
+  for (size_t i = 0; i < phdr_num_; ++i) {
+    const ElfW(Phdr)* phdr = &phdr_table_[i];
+    if (phdr->p_type != PT_NOTE) {
+      continue;
+    }
+    bool mapped = false;
+    for (size_t j = 0; j < phdr_num_; ++j) {
+      const ElfW(Phdr)* load = &phdr_table_[j];
+      mapped |= load->p_type == PT_LOAD && phdr->p_vaddr >= load->p_vaddr
+          && phdr->p_vaddr + phdr->p_filesz <= load->p_vaddr + load->p_filesz;
+    }
+    const char* note = reinterpret_cast<const char*>(phdr->p_vaddr + load_bias_);
+    size_t left = mapped ? phdr->p_filesz : 0;
+    while (left >= sizeof(ElfW(Nhdr))) {
+      const ElfW(Nhdr)* header = reinterpret_cast<const ElfW(Nhdr)*>(note);
+      const size_t name = (static_cast<size_t>(header->n_namesz) + 3) & ~size_t(3);
+      const size_t desc = (static_cast<size_t>(header->n_descsz) + 3) & ~size_t(3);
+      if (sizeof(*header) + name + desc > left) {
+        break;
+      }
+      if (header->n_type == 3 /* NT_GNU_BUILD_ID */ && header->n_namesz == 4
+          && !memcmp(note + sizeof(*header), "GNU", 4)) {
+        *size = header->n_descsz;
+        return note + sizeof(*header) + name;
+      }
+      note += sizeof(*header) + name + desc;
+      left -= sizeof(*header) + name + desc;
+    }
+  }
+  return nullptr;
+}
+
 bool ElfReader::LoadSegments() {
   // Collect executable segments for TLS patching after thunk regions are registered
   struct exec_segment {
@@ -743,6 +777,27 @@ bool ElfReader::LoadSegments() {
   // Pass 1: count MRS TPIDR_EL0 instructions to size the thunk region exactly.
   // Pass 2: allocate thunks and patch instructions.
   if (_tls_patcher_funcs.count_tls && _tls_patcher_funcs.patch_tls && !exec_segments.empty()) {
+    // Unless an earlier program left the patched code (patch_cache.c).
+    hybris_code code = {};
+    if (_tls_patcher_funcs.load_patched && exec_segments.size() <= HYBRIS_CODE_SEGMENTS) {
+      code.id = FindBuildId(&code.id_size);
+      code.file_size = file_size_;
+      code.start = reinterpret_cast<char*>(load_start_);
+      code.elf_size = phdr_table_get_load_size(phdr_table_, phdr_num_);
+      code.room = load_size_ - code.elf_size;
+      for (const auto& seg : exec_segments) {
+        code.segment[code.segments++] = {seg.addr, seg.size, seg.orig_prot | PROT_READ};
+      }
+      int loaded = code.id ? _tls_patcher_funcs.load_patched(&code) : 0;
+      if (loaded < 0) {
+        DL_ERR("couldn't map the patched code of \"%s\": %s", name_.c_str(), strerror(errno));
+        return false;
+      }
+      if (loaded > 0) {
+        return true;
+      }
+    }
+
     // Pass 1: count
     size_t total_mrs_count = 0;
     for (const auto& seg : exec_segments) {
@@ -811,6 +866,10 @@ bool ElfReader::LoadSegments() {
         DL_ERR("couldn't make thunk region read-only for \"%s\": %s", name_.c_str(), strerror(errno));
         return false;
       }
+    }
+
+    if (code.id) {
+      _tls_patcher_funcs.store_patched(&code, total_mrs_count);
     }
   }
 

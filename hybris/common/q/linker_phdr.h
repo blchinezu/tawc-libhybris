@@ -64,6 +64,7 @@ class ElfReader {
   bool ReadDynamicSection();
   bool ReserveAddressSpace(address_space_params* address_space);
   bool LoadSegments();
+  const void* FindBuildId(size_t* size) const;
   bool FindPhdr();
   bool CheckPhdr(ElfW(Addr));
   bool CheckFileRange(ElfW(Addr) offset, size_t size, size_t alignment);

@@ -139,3 +139,44 @@ static void hybris_patch_tls_arch(void* segment_addr, size_t segment_size, int t
         __builtin___clear_cache(segment_addr, (char*)segment_addr + segment_size);
     }
 }
+
+#define SITE_WORD_BITS 25
+
+/* The thunks know: their first instruction has the register, the last one
+ * jumps to the instruction after the patched one. */
+int hybris_tls_sites(const struct hybris_code* code, const void* thunks, size_t count, uint32_t* sites) {
+    for (size_t i = 0; i < count; i++) {
+        const uint32_t* thunk = (const uint32_t*)thunks + i * THUNK_SIZE / 4;
+        int32_t back = (int32_t)(thunk[3] << 6) >> 6;
+        const char* site = (const char*)(thunk + 3 + back - 1);
+        size_t s = 0;
+        while (s < code->segments && (site < (char*)code->segment[s].addr
+                                      || site >= (char*)code->segment[s].addr + code->segment[s].size))
+            s++;
+        if (s == code->segments || !is_mrs_tpidr_el0(thunk[0]))
+            return 0;
+        size_t word = (site - (char*)code->segment[s].addr) / 4;
+        if (word >> SITE_WORD_BITS)
+            return 0;
+        sites[i] = (uint32_t)(s << (SITE_WORD_BITS + 5) | word << 5 | (thunk[0] & 31));
+    }
+    return 1;
+}
+
+static void hybris_write_thunks_arch(const struct hybris_code* code, const uint32_t* sites, size_t count,
+                                     int tls_offset, void* thunks) {
+    for (size_t i = 0; i < count; i++) {
+        uint32_t* text = (uint32_t*)code->segment[sites[i] >> (SITE_WORD_BITS + 5)].addr;
+        uint32_t word = sites[i] >> 5 & ((1u << SITE_WORD_BITS) - 1);
+        generate_tls_thunk(tls_offset, sites[i] & 31, text + word, (char*)thunks + i * THUNK_SIZE);
+    }
+    __builtin___clear_cache((char*)thunks, (char*)thunks + count * THUNK_SIZE);
+}
+
+int hybris_same_code(const uint32_t* patched, const void* code, size_t count) {
+    const uint32_t* text = (const uint32_t*)code;
+    for (size_t i = 0; i < count; i++)
+        if (patched[i] != text[i] && !is_mrs_tpidr_el0(text[i]))
+            return 0;
+    return 1;
+}
