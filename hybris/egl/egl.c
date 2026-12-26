@@ -438,7 +438,56 @@ const char * eglQueryString(EGLDisplay dpy, EGLint name)
 }
 
 HYBRIS_IMPLEMENT_FUNCTION4(egl, EGLBoolean, eglGetConfigs, EGLDisplay, EGLConfig *, EGLint, EGLint *);
-HYBRIS_IMPLEMENT_FUNCTION5(egl, EGLBoolean, eglChooseConfig, EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
+/* Is this a Qt program? Asked again until it is: Qt can be loaded late. */
+static int _program_uses_qt(void)
+{
+	static const char *const names[] = { "libQt6Gui.so.6", "libQt5Gui.so.5" };
+	static int found = 0;
+
+	for (size_t i = 0; !found && i < sizeof(names) / sizeof(names[0]); i++) {
+		void *lib = dlopen(names[i], RTLD_LAZY | RTLD_NOLOAD);
+		if (lib) {
+			dlclose(lib);
+			found = 1;
+		}
+	}
+	return found;
+}
+
+/*
+ * Distros build Qt for desktop GL, so it asks for configs that can do
+ * EGL_OPENGL_BIT. Android has none, and Qt then draws nothing at all. It
+ * works with an ES config: it reads from the config which GL it got.
+ * Only for Qt. Another program may ask this to find out whether there is
+ * desktop GL, and needs the real answer to choose ES by itself.
+ */
+EGLBoolean eglChooseConfig(EGLDisplay dpy, const EGLint *attrib_list,
+		EGLConfig *configs, EGLint config_size, EGLint *num_config)
+{
+	static EGLBoolean (*f)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *) FP_ATTRIB = NULL;
+	HYBRIS_DLSYSM(egl, &f, "eglChooseConfig");
+
+	EGLint attribs[128];
+	size_t n = 0;
+	int desktop = 0;
+
+	while (attrib_list && attrib_list[n] != EGL_NONE && n + 2 < sizeof(attribs) / sizeof(attribs[0])) {
+		attribs[n] = attrib_list[n];
+		attribs[n + 1] = attrib_list[n + 1];
+		if ((attribs[n] == EGL_RENDERABLE_TYPE || attribs[n] == EGL_CONFORMANT)
+				&& attribs[n + 1] != EGL_DONT_CARE && (attribs[n + 1] & EGL_OPENGL_BIT)) {
+			attribs[n + 1] = (attribs[n + 1] & ~EGL_OPENGL_BIT) | EGL_OPENGL_ES2_BIT;
+			desktop = 1;
+		}
+		n += 2;
+	}
+	if (!desktop || attrib_list[n] != EGL_NONE || !_program_uses_qt())
+		return f(dpy, attrib_list, configs, config_size, num_config);
+
+	attribs[n] = EGL_NONE;
+	return f(dpy, attribs, configs, config_size, num_config);
+}
+
 EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint attribute, EGLint *value)
 {
 	/* Let the active platform plugin override the attribute first.
@@ -831,6 +880,7 @@ static struct FuncNamePair _eglHybrisOverrideFunctions[] = {
 	OVERRIDE_SAMENAME(eglGetError),
 	OVERRIDE_SAMENAME(eglGetDisplay),
 	OVERRIDE_SAMENAME(eglGetPlatformDisplay),
+	OVERRIDE_SAMENAME(eglChooseConfig),
 	OVERRIDE_SAMENAME(eglInitialize),
 	OVERRIDE_SAMENAME(eglTerminate),
 	OVERRIDE_SAMENAME(eglCreateWindowSurface),
