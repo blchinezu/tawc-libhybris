@@ -5,6 +5,7 @@ lib_LTLIBRARIES = \
 
 libEGL__GL_LIB_SUFFIX__la_SOURCES = \
 	egl.c \
+	dmabuf.c \
 	helper.cpp \
 	ws.c
 
