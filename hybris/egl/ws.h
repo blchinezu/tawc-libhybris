@@ -40,6 +40,8 @@ struct egl_image
 	EGLenum target;
 	struct _EGLDisplay *ws_dpy;
 	EGLClientBuffer ws_buffer;
+	/* Exported or imported as a DMABUF (dmabuf.c), else NULL. */
+	struct hybris_dmabuf *dmabuf;
 };
 
 struct ws_module {

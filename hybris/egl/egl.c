@@ -32,6 +32,7 @@
 #include <malloc.h>
 #include "ws.h"
 #include "helper.h"
+#include "dmabuf.h"
 #include <assert.h>
 
 
@@ -412,6 +413,7 @@ EGLBoolean eglTerminate(EGLDisplay dpy)
 	struct _EGLDisplay *display = hybris_egl_display_get_mapping(dpy);
 	ws_Terminate(display);
 	_x11_terminated = 1;
+	hybris_dmabuf_before_terminate();
 	return (*_eglTerminate)(dpy);
 }
 
@@ -449,7 +451,8 @@ const char * eglQueryString(EGLDisplay dpy, EGLint name)
 	}
 #endif
 
-	return ws_eglQueryString(dpy, name, _eglQueryString);
+	const char *ret = ws_eglQueryString(dpy, name, _eglQueryString);
+	return name == EGL_EXTENSIONS ? hybris_dmabuf_extensions(ret) : ret;
 }
 
 HYBRIS_IMPLEMENT_FUNCTION4(egl, EGLBoolean, eglGetConfigs, EGLDisplay, EGLConfig *, EGLint, EGLint *);
@@ -703,6 +706,7 @@ EGLBoolean _my_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, E
 	HYBRIS_TRACE_BEGIN("hybris-egl", "eglSwapBuffersWithDamageEXT", "");
 	HYBRIS_DLSYSM(egl, &_eglSwapBuffers, "eglSwapBuffers");
 
+	hybris_dmabuf_before_swap(dpy);
 	if (egl_helper_has_mapping(surface)) {
 		win = egl_helper_get_mapping(surface);
 		ws_prepareSwap(dpy, win, rects, n_rects);
@@ -738,7 +742,12 @@ static EGLImageKHR _my_eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum
 
 	ws_passthroughImageKHR(&newctx, &newtarget, &newbuffer, &newattrib_list);
 
-	EGLImageKHR eik = (*_eglCreateImageKHR)(dpy, newctx, newtarget, newbuffer, newattrib_list);
+	struct hybris_dmabuf *dmabuf = NULL;
+	if (target == EGL_LINUX_DMA_BUF_EXT)
+		dmabuf = hybris_dmabuf_import(dpy, attrib_list);
+
+	EGLImageKHR eik = dmabuf ? hybris_dmabuf_image(dmabuf)
+			: (*_eglCreateImageKHR)(dpy, newctx, newtarget, newbuffer, newattrib_list);
 
 	if (eik == EGL_NO_IMAGE_KHR) {
 		return EGL_NO_IMAGE_KHR;
@@ -750,6 +759,7 @@ static EGLImageKHR _my_eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum
 	image->target = target;
 	image->ws_dpy = display;
 	image->ws_buffer = newbuffer;
+	image->dmabuf = dmabuf;
 
 	return (EGLImageKHR)image;
 }
@@ -768,10 +778,22 @@ static void _my_glEGLImageTargetRenderbufferStorageOES(GLenum target, GLeglImage
 	(*_glEGLImageTargetRenderbufferStorageOES)(target, img ? img->egl_image : NULL);
 }
 
+/* The driver's image of a DMABUF goes with its last user. */
+static EGLBoolean _destroyDmabufImage(struct egl_image *img)
+{
+	if (!img || !img->dmabuf)
+		return EGL_FALSE;
+	hybris_dmabuf_release(img->dmabuf, img->target == EGL_LINUX_DMA_BUF_EXT);
+	free(img);
+	return EGL_TRUE;
+}
+
 EGLBoolean _my_eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image)
 {
 	HYBRIS_DLSYSM(egl, &_eglDestroyImageKHR, "eglDestroyImageKHR");
 	struct egl_image *img = image;
+	if (_destroyDmabufImage(img))
+		return EGL_TRUE;
 	EGLBoolean ret = (*_eglDestroyImageKHR)(dpy, img ? img->egl_image : NULL);
 	if (ret == EGL_TRUE) {
 		free(img);
@@ -823,6 +845,7 @@ EGLImage eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target,
 	image->target = target;
 	image->ws_dpy = display;
 	image->ws_buffer = newbuffer;
+	image->dmabuf = NULL;
 
 	return (EGLImage)image;
 }
@@ -831,6 +854,8 @@ EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage image)
 {
 	HYBRIS_DLSYSM(egl, &_eglDestroyImage, "eglDestroyImage");
 	struct egl_image *img = image;
+	if (_destroyDmabufImage(img))
+		return EGL_TRUE;
 	EGLBoolean ret = (*_eglDestroyImage)(dpy, img ? img->egl_image : NULL);
 	if (ret == EGL_TRUE) {
 		free(img);
@@ -987,7 +1012,9 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname)
 	if (result)
 		return result->func;
 
-	__eglMustCastToProperFunctionPointerType ret = NULL;
+	__eglMustCastToProperFunctionPointerType ret = hybris_dmabuf_get_proc(procname);
+	if (ret)
+		return ret;
 
 	switch (_egl_context_client_version) {
 		case 1:  // OpenGL ES 1.x API
