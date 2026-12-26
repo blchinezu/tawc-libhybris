@@ -91,6 +91,9 @@ protected:
 	virtual int setBuffersDimensions(int width, int height) = 0;
 	virtual int setUsage(uint64_t usage) = 0;
 	virtual int setBufferCount(int cnt) = 0;
+	// How many pictures ago the content of the buffer dequeued last was
+	// made, 0 if unknown.
+	virtual int bufferAge() const { return 0; }
 	// NATIVE_WINDOW_API_DISCONNECT: the producer forgets every buffer.
 	virtual void apiDisconnect() {}
 private:

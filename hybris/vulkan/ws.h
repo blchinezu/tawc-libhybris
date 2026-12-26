@@ -44,6 +44,8 @@ struct ws_module {
     void (*vkDestroySurfaceKHR)(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator);
     void (*patchSurfaceCapabilities)(VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities);
     void (*prepareSwapchain)(const VkSwapchainCreateInfoKHR* pCreateInfo);
+    /* What the picture this thread presents next changed; none for everything. */
+    void (*setPresentDamage)(const VkRectLayerKHR* rects, uint32_t count);
 #endif
     void (*vkSetInstanceProcAddrFunc)(PFN_vkVoidFunction addr);
 #ifdef WANT_X11
@@ -66,6 +68,7 @@ VkBool32 ws_vkGetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice ph
 void ws_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator);
 void ws_patchSurfaceCapabilities(VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities);
 void ws_prepareSwapchain(const VkSwapchainCreateInfoKHR* pCreateInfo);
+void ws_setPresentDamage(const VkRectLayerKHR* rects, uint32_t count);
 #endif
 void ws_vkSetInstanceProcAddrFunc(PFN_vkVoidFunction addr);
 #ifdef WANT_X11

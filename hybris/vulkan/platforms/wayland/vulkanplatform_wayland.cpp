@@ -589,6 +589,7 @@ struct ws_module ws_module_info = {
     waylandws_vkDestroySurfaceKHR,
     waylandws_patchSurfaceCapabilities,
     waylandws_prepareSwapchain,
+    WaylandNativeWindow::setPresentDamage,
     waylandws_vkSetInstanceProcAddrFunc,
 #ifdef HYBRIS_VK_X11
     waylandws_vkCreateXcbSurfaceKHR,

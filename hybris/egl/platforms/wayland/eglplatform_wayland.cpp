@@ -57,8 +57,7 @@ extern "C" {
 // loads with an older libwayland-client and the symbol is then NULL.
 extern "C" struct wl_display *wl_proxy_get_display(struct wl_proxy *proxy) __attribute__((weak));
 
-static const char *  (*_eglQueryString)(EGLDisplay dpy, EGLint name) = NULL;
-static __eglMustCastToProperFunctionPointerType (*_eglGetProcAddress)(const char *procname) = NULL;
+extern "C" void *hybris_android_egl_dlsym(const char *symbol);
 
 struct WaylandDisplay {
 	_EGLDisplay base;
@@ -313,14 +312,126 @@ extern "C" void waylandws_passthroughImageKHR(EGLContext *ctx, EGLenum *target, 
 	eglplatformcommon_passthroughImageKHR(ctx, target, buffer, attrib_list);
 }
 
+/*
+ * A program that knows how old the picture in its next buffer is redraws only
+ * what changed since. EGL_EXT_buffer_age tells it; GTK 3 and 4 look for no
+ * other name. Mali has the query from EGL_KHR_partial_update instead, where
+ * the old picture is only there for programs that also call
+ * eglSetDamageRegionKHR(): all others find garbage around what they draw.
+ *
+ * For those the driver has to keep the picture (EGL_BUFFER_PRESERVED, its age
+ * is 1 then). The first question gets 0, draw everything. A program that sets
+ * a damage region for that picture, as Firefox does, is left alone for good.
+ */
+static bool forgets_pictures(EGLDisplay dpy)
+{
+	static const char *(*query_string)(EGLDisplay, EGLint) = NULL;
+	static int forgets = -1;
+	if (forgets < 0) {
+		if (!query_string)
+			query_string = (const char *(*)(EGLDisplay, EGLint)) hybris_android_egl_dlsym("eglQueryString");
+		const char *ext = query_string ? query_string(dpy, EGL_EXTENSIONS) : NULL;
+		if (!ext)
+			return false;
+		forgets = strstr(ext, "EGL_KHR_partial_update") && !strstr(ext, "EGL_EXT_buffer_age");
+	}
+	return forgets;
+}
+
+static EGLBoolean (*_eglQuerySurface)(EGLDisplay, EGLSurface, EGLint, EGLint *) = NULL;
+static EGLBoolean (*_eglSurfaceAttrib)(EGLDisplay, EGLSurface, EGLint, EGLint) = NULL;
+static EGLBoolean (*_eglSwapBuffers)(EGLDisplay, EGLSurface) = NULL;
+static EGLint (*_eglGetError)(void) = NULL;
+
+static bool load_driver_functions()
+{
+	if (!_eglGetError) {
+		_eglQuerySurface = (EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint *)) hybris_android_egl_dlsym("eglQuerySurface");
+		_eglSurfaceAttrib = (EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint)) hybris_android_egl_dlsym("eglSurfaceAttrib");
+		_eglSwapBuffers = (EGLBoolean (*)(EGLDisplay, EGLSurface)) hybris_android_egl_dlsym("eglSwapBuffers");
+		_eglGetError = (EGLint (*)(void)) hybris_android_egl_dlsym("eglGetError");
+	}
+	return _eglQuerySurface && _eglSurfaceAttrib && _eglSwapBuffers && _eglGetError;
+}
+
+static bool keeps_picture(EGLDisplay dpy, EGLSurface surface)
+{
+	EGLint behavior = EGL_BUFFER_DESTROYED;
+	return _eglQuerySurface(dpy, surface, EGL_SWAP_BEHAVIOR, &behavior) && behavior == EGL_BUFFER_PRESERVED;
+}
+
+/* EGL_FALSE leaves the question to the driver. */
+extern "C" EGLBoolean waylandws_queryBufferAge(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win, EGLint *age)
+{
+	WaylandNativeWindow *window = static_cast<WaylandNativeWindow *>((struct ANativeWindow *)win);
+	EGLint value = 0;
+
+	if (window->age_mode == WaylandNativeWindow::AGE_REGION || !forgets_pictures(dpy) || !load_driver_functions())
+		return EGL_FALSE;
+	/* Asked in any case: eglSetDamageRegionKHR() fails otherwise. It fails
+	 * for a surface that isn't current, and so does the driver's answer. */
+	if (!_eglQuerySurface(dpy, surface, EGL_BUFFER_AGE_KHR, &value)) {
+		_eglGetError();
+		return EGL_FALSE;
+	}
+	*age = 0;
+	if (window->age_mode == WaylandNativeWindow::AGE_NEW) {
+		window->age_mode = WaylandNativeWindow::AGE_KEEP;
+		return EGL_TRUE;
+	}
+	if (!keeps_picture(dpy, surface)) {
+		/* From the next picture on. If this surface can't, it stays 0. */
+		if (!_eglSurfaceAttrib(dpy, surface, EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED))
+			_eglGetError();
+		return EGL_TRUE;
+	}
+	/* Adreno takes the next buffer only now, in the new size if the window
+	 * was resized, and still says 1: nothing of the old picture is in it. */
+	*age = window->resizedSincePicture() ? 0 : value;
+	/* To keep the picture the driver takes the next buffer as soon as it
+	 * hands over the last one. A resize since then is too late for it, and
+	 * the new picture would be cut or too small: have it handed back unseen,
+	 * nothing is drawn into it yet. */
+	if (window->beginDrop()) {
+		_eglSwapBuffers(dpy, surface);
+		window->endDrop();
+		*age = 0;
+	}
+	if (window->age_mode == WaylandNativeWindow::AGE_KEEP_LAST) {
+		_eglSurfaceAttrib(dpy, surface, EGL_SWAP_BEHAVIOR, EGL_BUFFER_DESTROYED);
+		_eglQuerySurface(dpy, surface, EGL_BUFFER_AGE_KHR, &value);
+		window->age_mode = WaylandNativeWindow::AGE_REGION;
+		*age = 0;
+	}
+	return EGL_TRUE;
+}
+
+/* EGL_FALSE leaves the call to the driver. */
+extern "C" EGLBoolean waylandws_setDamageRegion(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win)
+{
+	WaylandNativeWindow *window = static_cast<WaylandNativeWindow *>((struct ANativeWindow *)win);
+
+	if (window->age_mode == WaylandNativeWindow::AGE_REGION)
+		return EGL_FALSE;
+	if (!load_driver_functions() || !keeps_picture(dpy, surface)) {
+		window->age_mode = WaylandNativeWindow::AGE_REGION;
+		return EGL_FALSE;
+	}
+	/* An error on such a surface, and not needed: all of the old picture is
+	 * there. The next picture goes the program's way. */
+	window->age_mode = WaylandNativeWindow::AGE_KEEP_LAST;
+	return EGL_TRUE;
+}
+
 extern "C" const char *waylandws_eglQueryString(EGLDisplay dpy, EGLint name, const char *(*real_eglQueryString)(EGLDisplay dpy, EGLint name))
 {
 	const char *ret = eglplatformcommon_eglQueryString(dpy, name, real_eglQueryString);
 	if (ret && name == EGL_EXTENSIONS)
 	{
 		static char eglextensionsbuf[2048];
-		snprintf(eglextensionsbuf, 2046, "%s %s", ret,
-			"EGL_EXT_swap_buffers_with_damage EGL_WL_create_wayland_buffer_from_image"
+		snprintf(eglextensionsbuf, 2046, "%s %s%s", ret,
+			"EGL_EXT_swap_buffers_with_damage EGL_WL_create_wayland_buffer_from_image",
+			forgets_pictures(dpy) ? " EGL_EXT_buffer_age" : ""
 		);
 		ret = eglextensionsbuf;
 	}
@@ -360,6 +471,8 @@ struct ws_module ws_module_info = {
 	waylandws_releaseDisplay,
 	waylandws_eglInitialized,
 	NULL, /* eglGetConfigAttrib (X11-only override; falls through) */
+	waylandws_queryBufferAge,
+	waylandws_setDamageRegion,
 };
 
 

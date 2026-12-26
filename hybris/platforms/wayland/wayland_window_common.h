@@ -68,6 +68,10 @@ public:
     // GPU-completion fence of the queued content, handed to the
     // compositor with the attach (android_wlegl v3); -1 = none.
     int acquire_fence = -1;
+    // When the compositor gave it back (CLOCK_MONOTONIC), 0 = never shown.
+    int64_t released_ns = 0;
+    // Which of the window's pictures it holds, counted from 1; 0 = none.
+    uint64_t picture = 0;
     ANativeWindowBuffer *other;
     struct wl_callback *creation_callback;
 

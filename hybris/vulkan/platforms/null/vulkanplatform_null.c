@@ -85,6 +85,7 @@ struct ws_module ws_module_info = {
     nullws_vkDestroySurfaceKHR,
     NULL,
     NULL,
+    NULL,
 #endif
     nullws_vkSetInstanceProcAddrFunc,
 };

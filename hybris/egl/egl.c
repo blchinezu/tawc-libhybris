@@ -536,7 +536,33 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface)
 	return result;
 }
 
-HYBRIS_IMPLEMENT_FUNCTION4(egl, EGLBoolean, eglQuerySurface, EGLDisplay, EGLSurface, EGLint, EGLint *);
+EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint *value)
+{
+	static EGLBoolean (*f)(EGLDisplay, EGLSurface, EGLint, EGLint *) FP_ATTRIB = NULL;
+
+	if (attribute == EGL_BUFFER_AGE_EXT && value && egl_helper_has_mapping(surface) &&
+	    ws_queryBufferAge(dpy, surface, egl_helper_get_mapping(surface), value))
+		return EGL_TRUE;
+
+	HYBRIS_DLSYSM(egl, &f, "eglQuerySurface");
+	return f(dpy, surface, attribute, value);
+}
+
+static EGLBoolean _my_eglSetDamageRegionKHR(EGLDisplay dpy, EGLSurface surface, EGLint *rects, EGLint n_rects)
+{
+	static EGLBoolean (*f)(EGLDisplay, EGLSurface, EGLint *, EGLint) FP_ATTRIB = NULL;
+
+	if (egl_helper_has_mapping(surface) &&
+	    ws_setDamageRegion(dpy, surface, egl_helper_get_mapping(surface)))
+		return EGL_TRUE;
+
+	if (!f) {
+		HYBRIS_DLSYSM(egl, &_eglGetProcAddress, "eglGetProcAddress");
+		f = (void *) (*_eglGetProcAddress)("eglSetDamageRegionKHR");
+	}
+	return f ? f(dpy, surface, rects, n_rects) : EGL_FALSE;
+}
+
 HYBRIS_IMPLEMENT_FUNCTION1(egl, EGLBoolean, eglBindAPI, EGLenum);
 HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLenum, eglQueryAPI);
 HYBRIS_IMPLEMENT_FUNCTION0(egl, EGLBoolean, eglWaitClient);
@@ -795,6 +821,10 @@ static EGLBoolean _my_eglQueryDisplayAttribEXT(EGLDisplay dpy, EGLint attribute,
 static struct FuncNamePair _eglHybrisOverrideFunctions[] = {
 	OVERRIDE_MY(eglCreateImageKHR),
 	OVERRIDE_MY(eglSwapBuffersWithDamageEXT),
+	/* The same call. Drivers list it too, and GTK 4 and Firefox prefer
+	 * it: from the driver it would go past the window's prepareSwap(). */
+	OVERRIDE_TO(eglSwapBuffersWithDamageKHR, _my_eglSwapBuffersWithDamageEXT),
+	OVERRIDE_MY(eglSetDamageRegionKHR),
 	OVERRIDE_MY(glEGLImageTargetTexture2DOES),
 	OVERRIDE_MY(glEGLImageTargetRenderbufferStorageOES),
 	OVERRIDE_MY(eglDestroyImageKHR),

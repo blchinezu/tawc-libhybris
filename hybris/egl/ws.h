@@ -68,6 +68,10 @@ struct ws_module {
 	 * EGL_FALSE to fall through to Android EGL. */
 	EGLBoolean (*eglGetConfigAttrib)(struct _EGLDisplay *dpy, EGLConfig config,
 	                                 EGLint attribute, EGLint *out_value);
+	/* Optional. EGL_BUFFER_AGE_EXT of a window surface, and
+	 * eglSetDamageRegionKHR() on one. EGL_FALSE leaves it to the driver. */
+	EGLBoolean (*queryBufferAge)(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win, EGLint *age);
+	EGLBoolean (*setDamageRegion)(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win);
 };
 
 EGLBoolean ws_init(const char * egl_platform);
@@ -86,5 +90,7 @@ void ws_setSwapInterval(EGLDisplay dpy, EGLNativeWindowType win, EGLint interval
 void ws_releaseDisplay(struct _EGLDisplay *dpy);
 EGLBoolean ws_eglGetConfigAttrib(struct _EGLDisplay *dpy, EGLConfig config,
                                  EGLint attribute, EGLint *out_value);
+EGLBoolean ws_queryBufferAge(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win, EGLint *age);
+EGLBoolean ws_setDamageRegion(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win);
 
 #endif
