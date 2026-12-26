@@ -52,7 +52,8 @@ endif
 
 if WANT_ARCH_ARM64
 libhybris_common_la_SOURCES += \
-	tls_patcher.c
+	tls_patcher.c \
+	patch_cache.c
 endif
 
 libhybris_common_la_CPPFLAGS = \

@@ -4031,6 +4031,8 @@ static void __hybris_linker_init()
     tls_patcher_funcs.patch_tls = hybris_patch_tls;
     tls_patcher_funcs.register_thunk_region = hybris_register_thunk_region;
     tls_patcher_funcs.count_tls = hybris_count_tls;
+    tls_patcher_funcs.load_patched = hybris_load_patched;
+    tls_patcher_funcs.store_patched = hybris_store_patched;
 #endif
     /* Wire on every arch: linker_tls.cpp uses this whenever it promotes
      * a TLS module to a static-TLS slot (IE or TLSDESC reloc), which is

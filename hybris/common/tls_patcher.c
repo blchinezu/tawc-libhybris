@@ -102,4 +102,8 @@ void hybris_patch_tls(void* segment_addr, size_t segment_size, const char* libra
 
 #ifdef __aarch64__
 #include "tls_patcher_aarch64.c"
+
+void hybris_write_thunks(const struct hybris_code* code, const uint32_t* sites, size_t count, void* thunks) {
+    hybris_write_thunks_arch(code, sites, count, hybris_calculate_tls_offset(), thunks);
+}
 #endif
