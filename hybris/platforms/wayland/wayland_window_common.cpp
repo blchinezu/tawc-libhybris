@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 
 #include "logging.h"
 
@@ -191,9 +192,6 @@ WaylandNativeWindow::WaylandNativeWindow(struct wl_egl_window *window,
     pthread_cond_init(&cond, NULL);
     m_queueReads = 0;
     m_freeBufs = 0;
-    m_damage_rects = NULL;
-    m_damage_n_rects = 0;
-    WaylandNativeWindow::setBufferCount(3);
     HYBRIS_TRACE_END("wayland-platform", "create_window", "");
 }
 
@@ -304,6 +302,9 @@ void WaylandNativeWindow::releaseBuffer(struct wl_buffer *buffer)
     }
     HYBRIS_TRACE_BEGIN("wayland-platform", "releaseBuffer", "-%p", wnb);
     wnb->busy = 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    wnb->released_ns = now.tv_sec * 1000000000LL + now.tv_nsec;
 
     ++m_freeBufs;
     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
@@ -381,6 +382,8 @@ int WaylandNativeWindow::cancelBuffer(BaseNativeWindowBuffer* buffer, int fenceF
     assert(it != m_bufList.end());
 
     wnb->busy = 0;
+    wnb->picture = 0; /* perhaps half drawn */
+    wnb->released_ns = 0;
     ++m_freeBufs;
     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
 
@@ -533,6 +536,8 @@ int WaylandNativeWindow::setBufferCount(int cnt) {
 
     lock();
 
+    /* 0 is Android's Vulkan starting over. */
+    m_maxBufs = cnt > 0 ? cnt : 3;
     int excess = (int)m_bufList.size() - cnt;
     if (excess > 0) {
         /* Decreasing buffer count, remove from beginning. Not the ones the
@@ -547,12 +552,6 @@ int WaylandNativeWindow::setBufferCount(int cnt) {
             it = m_bufList.erase(it);
             --excess;
         }
-
-    } else {
-        /* Increasing buffer count, start from current size */
-        for (int i = (int)m_bufList.size(); i < cnt; i++)
-            (void)addBuffer();
-
     }
 
     unlock();

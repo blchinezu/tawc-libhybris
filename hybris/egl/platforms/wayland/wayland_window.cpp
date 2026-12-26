@@ -32,7 +32,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "logging.h"
@@ -75,6 +77,55 @@ void WaylandNativeWindow::callbackDone(struct wl_callback *callback)
         frame();
 }
 
+/* A compositor's GPU may read a buffer a little longer than the compositor
+ * keeps it. */
+static const int64_t READ_NS = 50000000;
+
+/* The buffer to draw into next. NULL if the window has all it may have and
+ * none is free. With the lock held. */
+WaylandNativeWindowBuffer *WaylandNativeWindow::pickBuffer()
+{
+    WaylandNativeWindowBuffer *read = NULL, *oldest = NULL;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = ts.tv_sec * 1000000000LL + ts.tv_nsec;
+
+    std::list<WaylandNativeWindowBuffer *>::iterator it = m_bufList.begin();
+    while (it != m_bufList.end()) {
+        WaylandNativeWindowBuffer *wnb = *it;
+        if (wnb->busy) {
+            ++it;
+            continue;
+        }
+        /* It doesn't match the window anymore. */
+        if (wnb->width != m_width || wnb->height != m_height
+            || wnb->format != m_format || wnb->usage != m_usage)
+        {
+            TRACE("wnb:%p,win:%p %i,%i %i,%i x%x,x%x x%x,x%x",
+                wnb,m_window,
+                wnb->width,m_width, wnb->height,m_height,
+                wnb->format,m_format, wnb->usage,m_usage);
+            destroyBuffer(wnb);
+            it = m_bufList.erase(it);
+            continue;
+        }
+        /* Of those surely read, the latest picture: a program that keeps it
+         * has the least to draw again. */
+        if (now - wnb->released_ns >= READ_NS && (!read || wnb->picture > read->picture))
+            read = wnb;
+        if (!oldest || wnb->released_ns < oldest->released_ns)
+            oldest = wnb;
+        ++it;
+    }
+    if (read)
+        return read;
+    /* So a window that draws all the time gets all its buffers, one that
+     * draws now and then two, and one that draws once has one. */
+    if ((int) m_bufList.size() < m_maxBufs)
+        return addBuffer();
+    return oldest;
+}
+
 int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fenceFd){
     HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer", "");
 
@@ -88,60 +139,28 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
 
     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
 
-    while (m_freeBufs==0) {
-        HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
-        readQueue(true);
-    }
-
-    std::list<WaylandNativeWindowBuffer *>::iterator it = m_bufList.begin();
-    for (; it != m_bufList.end(); it++)
-    {
-         if ((*it)->busy)
-             continue;
-         if ((*it)->youngest == 1)
-             continue;
-         break;
-    }
-
-    if (it==m_bufList.end()) {
-        HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer_worst_case_scenario", "");
-        HYBRIS_TRACE_END("wayland-platform", "dequeueBuffer_worst_case_scenario", "");
-
-        it = m_bufList.begin();
-        for (; it != m_bufList.end() && (*it)->busy; it++)
-        {}
-
-    }
-    if (it==m_bufList.end()) {
-        /* The count was wrong: the next call waits for a release. */
+    while (!(wnb = pickBuffer())) {
         m_freeBufs = 0;
-        *buffer = NULL;
-        *fenceFd = -1;
-        unlock();
-        HYBRIS_TRACE_BEGIN("wayland-platform", "dequeueBuffer_no_free_buffers", "");
-        HYBRIS_TRACE_END("wayland-platform", "dequeueBuffer_no_free_buffers", "");
-        TRACE("%p: no free buffers", buffer);
-        return -EAGAIN;
+        /* The driver wants its next buffer in the swap already, to keep the
+         * old picture (eglplatform_wayland.cpp). A compositor may hold every
+         * picture of a synchronized subsurface until this thread commits the
+         * parent (TAWC returns the replaced ones), and then none ever gets
+         * free here: go on with one more. */
+        if (m_in_swap && m_queued && m_bufList.size() < 4) {
+            waitForBuffer(100);
+            if (m_freeBufs == 0)
+                addBuffer();
+        } else {
+            readQueue(true);
+        }
     }
-
-    wnb = *it;
-    assert(wnb!=NULL);
     HYBRIS_TRACE_END("wayland-platform", "dequeueBuffer_wait_for_buffer", "");
 
-    /* If the buffer doesn't match the window anymore, re-allocate */
-    if (wnb->width != m_width || wnb->height != m_height
-        || wnb->format != m_format || wnb->usage != m_usage)
-    {
-        TRACE("wnb:%p,win:%p %i,%i %i,%i x%x,x%x x%x,x%x",
-            wnb,m_window,
-            wnb->width,m_width, wnb->height,m_height,
-            wnb->format,m_format, wnb->usage,m_usage);
-        destroyBuffer(wnb);
-        m_bufList.erase(it);
-        wnb = addBuffer();
-    }
-
     wnb->busy = 1;
+    /* As Android's BufferQueue counts: 1 is the picture before this one. */
+    m_buffer_age = wnb->picture ? (int) (m_pictures + 1 - wnb->picture) : 0;
+    m_taken_width = wnb->width;
+    m_taken_height = wnb->height;
     *buffer = wnb;
     *fenceFd = -1;
     --m_freeBufs;
@@ -155,12 +174,71 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
     return NO_ERROR;
 }
 
+/* Reads events until a buffer is free, but no longer than that. */
+void WaylandNativeWindow::waitForBuffer(int ms)
+{
+    struct timespec now, end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_nsec += ms * 1000000L;
+
+    wl_display_flush(m_display);
+    while (m_freeBufs == 0) {
+        if (wl_display_prepare_read_queue(m_display, wl_queue) != 0) {
+            if (wl_display_dispatch_queue_pending(m_display, wl_queue) < 0)
+                return;
+            continue;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long left = (end.tv_sec - now.tv_sec) * 1000 + (end.tv_nsec - now.tv_nsec) / 1000000;
+        struct pollfd fd = { wl_display_get_fd(m_display), POLLIN, 0 };
+        if (left <= 0 || poll(&fd, 1, left) <= 0) {
+            wl_display_cancel_read(m_display);
+            return;
+        }
+        if (wl_display_read_events(m_display) < 0)
+            return;
+        wl_display_dispatch_queue_pending(m_display, wl_queue);
+    }
+}
+
+int WaylandNativeWindow::bufferAge() const
+{
+    /* Only Adreno has been seen asking, for programs that use
+     * eglSetDamageRegionKHR(). */
+    return m_buffer_age;
+}
+
+bool WaylandNativeWindow::beginDrop()
+{
+    lock();
+    m_drop = m_taken_width && (m_taken_width != m_width || m_taken_height != m_height);
+    bool ret = m_drop;
+    unlock();
+    return ret;
+}
+
+void WaylandNativeWindow::endDrop()
+{
+    lock();
+    m_drop = false;
+    unlock();
+}
+
+bool WaylandNativeWindow::resizedSincePicture()
+{
+    lock();
+    bool ret = m_window && (m_window->attached_width != m_width || m_window->attached_height != m_height);
+    unlock();
+    return ret;
+}
+
 void WaylandNativeWindow::prepareSwap(EGLint *damage_rects, EGLint damage_n_rects)
 {
     lock();
     m_damage_rects = damage_rects;
     m_damage_n_rects = damage_n_rects;
     m_in_swap = true;
+    m_queued = false;
     m_sync_sent = false;
     unlock();
 }
@@ -239,6 +317,7 @@ void WaylandNativeWindow::attachBufferLocked(WaylandNativeWindowBuffer *wnb)
         close(wnb->acquire_fence);
         wnb->acquire_fence = -1;
     }
+    wnb->picture = ++m_pictures;
     m_window->attached_width = wnb->width;
     m_window->attached_height = wnb->height;
     fronted.push_back(wnb);
@@ -280,6 +359,13 @@ int WaylandNativeWindow::queueBuffer(BaseNativeWindowBuffer* buffer, int fenceFd
 
     HYBRIS_TRACE_BEGIN("wayland-platform", "queueBuffer", "-%p", wnb);
     lock();
+    m_taken_width = 0;
+    m_queued = true;
+    if (m_drop) {
+        unlock();
+        HYBRIS_TRACE_END("wayland-platform", "queueBuffer", "-%p", wnb);
+        return cancelBuffer(buffer, fenceFd);
+    }
 
     if (debugenvchecked == 0)
     {

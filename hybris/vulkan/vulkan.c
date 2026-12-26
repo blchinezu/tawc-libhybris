@@ -233,6 +233,8 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* pName)
         return (PFN_vkVoidFunction)vkGetPhysicalDeviceSurfaceCapabilities2KHR;
     } else if (!strcmp(pName, "vkCreateSwapchainKHR")) {
         return (PFN_vkVoidFunction)vkCreateSwapchainKHR;
+    } else if (!strcmp(pName, "vkQueuePresentKHR")) {
+        return (PFN_vkVoidFunction)vkQueuePresentKHR;
     } else if (!strcmp(pName, "vkGetDeviceProcAddr")) {
         return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
 #endif
@@ -254,6 +256,8 @@ PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice device, const char* pName)
 
     if (!strcmp(pName, "vkCreateSwapchainKHR")) {
         return (PFN_vkVoidFunction)vkCreateSwapchainKHR;
+    } else if (!strcmp(pName, "vkQueuePresentKHR")) {
+        return (PFN_vkVoidFunction)vkQueuePresentKHR;
     }
 
     return _real_vkGetDeviceProcAddr(device, pName);
@@ -499,14 +503,42 @@ VkResult vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* p
     }
     return _real_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
 }
+
+static VkResult (*_real_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR*) = NULL;
+
+/* What a picture changed (VK_KHR_incremental_present) goes to the window from
+ * here: Android's Vulkan ignores it in mailbox mode, where it may skip
+ * pictures. On Wayland the damage of skipped pictures adds up. */
+VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
+{
+    const VkPresentRegionKHR *region = NULL;
+    const VkBaseInStructure *next = (const VkBaseInStructure *)pPresentInfo->pNext;
+    VkResult result;
+
+    if (!_real_vkQueuePresentKHR) {
+        if (!vulkan_handle) _init_androidvulkan();
+        _real_vkQueuePresentKHR = (VkResult (*)(VkQueue, const VkPresentInfoKHR*))
+            android_dlsym(vulkan_handle, "vkQueuePresentKHR");
+    }
+    for (; next && pPresentInfo->swapchainCount == 1; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR)
+            region = ((const VkPresentRegionsKHR *)next)->pRegions;
+    }
+    if (!region || !region->pRectangles || region->rectangleCount == 0)
+        return _real_vkQueuePresentKHR(queue, pPresentInfo);
+    ws_setPresentDamage(region->pRectangles, region->rectangleCount);
+    result = _real_vkQueuePresentKHR(queue, pPresentInfo);
+    ws_setPresentDamage(NULL, 0);
+    return result;
+}
 #else
 VULKAN_IDLOAD(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
 VULKAN_IDLOAD(vkCreateSwapchainKHR);
+VULKAN_IDLOAD(vkQueuePresentKHR);
 #endif
 VULKAN_IDLOAD(vkDestroySwapchainKHR);
 VULKAN_IDLOAD(vkGetSwapchainImagesKHR);
 VULKAN_IDLOAD(vkAcquireNextImageKHR);
-VULKAN_IDLOAD(vkQueuePresentKHR);
 VULKAN_IDLOAD(vkGetDeviceGroupPresentCapabilitiesKHR);
 VULKAN_IDLOAD(vkGetDeviceGroupSurfacePresentModesKHR);
 VULKAN_IDLOAD(vkGetPhysicalDevicePresentRectanglesKHR);

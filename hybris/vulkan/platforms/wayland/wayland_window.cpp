@@ -110,6 +110,9 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
 
     HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
 
+    if (m_freeBufs == 0 && (int) m_bufList.size() < m_maxBufs)
+        addBuffer();
+
     while (m_freeBufs==0) {
         HYBRIS_TRACE_COUNTER("wayland-platform", "m_freeBufs", "%i", m_freeBufs);
         readQueue(true);
@@ -178,6 +181,16 @@ int WaylandNativeWindow::dequeueBuffer(BaseNativeWindowBuffer **buffer, int *fen
     return NO_ERROR;
 }
 
+// vkQueuePresentKHR queues the buffer on the thread that called it.
+static thread_local const VkRectLayerKHR *present_damage;
+static thread_local uint32_t present_damage_count;
+
+void WaylandNativeWindow::setPresentDamage(const VkRectLayerKHR *rects, uint32_t count)
+{
+    present_damage = rects;
+    present_damage_count = count;
+}
+
 void WaylandNativeWindow::presentBuffer(WaylandNativeWindowBuffer *wnb)
 {
     int ret = 0;
@@ -223,12 +236,11 @@ void WaylandNativeWindow::presentBuffer(WaylandNativeWindowBuffer *wnb)
     // https://bugs.freedesktop.org/78190
     if (wl_proxy_get_version((struct wl_proxy *) wl_surface_wrapper) >=
         WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
-        if (m_damage_n_rects > 0 && m_window->attached_height > 0) {
-            for (size_t i = 0; i < m_damage_n_rects; i++) {
-                const android_native_rect_t *rect = &m_damage_rects[i];
-                wl_surface_damage_buffer(wl_surface_wrapper,
-                                         rect->left, m_window->attached_height - rect->top - rect->bottom,
-                                         rect->right, rect->bottom);
+        if (wnb && present_damage_count > 0) {
+            for (uint32_t i = 0; i < present_damage_count; i++) {
+                const VkRectLayerKHR &rect = present_damage[i];
+                wl_surface_damage_buffer(wl_surface_wrapper, rect.offset.x, rect.offset.y,
+                                         rect.extent.width, rect.extent.height);
             }
         } else if (wnb) {
             wl_surface_damage_buffer(wl_surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
@@ -249,9 +261,6 @@ void WaylandNativeWindow::presentBuffer(WaylandNativeWindowBuffer *wnb)
 
     wl_display_flush(m_display);
 
-    // TODO damage areas
-    m_damage_rects = NULL;
-    m_damage_n_rects = 0;
 }
 
 static int debugenvchecked = 0;

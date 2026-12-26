@@ -38,6 +38,7 @@ extern "C" {
 }
 
 #include <list>
+#include <vulkan/vulkan.h>
 
 class WaylandNativeWindow : public BaseNativeWindow {
 public:
@@ -52,6 +53,10 @@ public:
     void releaseBuffer(struct wl_buffer *buffer);
 
     virtual int setSwapInterval(int interval);
+
+    // What the picture the calling thread presents next changed, counted
+    // from the top; none for everything.
+    static void setPresentDamage(const VkRectLayerKHR *rects, uint32_t count);
 
     static void sync_callback(void *data, struct wl_callback *callback, uint32_t serial);
     static void registry_handle_global(void *data, struct wl_registry *registry, uint32_t name,
@@ -104,9 +109,8 @@ private:
     pthread_cond_t cond;
     int m_queueReads;
     int m_freeBufs;
-    // TODO damage rects
-    struct android_native_rect_t *m_damage_rects;
-    size_t m_damage_n_rects;
+    // The most it may have. They are made when they are needed.
+    int m_maxBufs = 3;
     struct wl_callback *frame_callback;
     int m_swap_interval;
     struct wl_display *wl_dpy_wrapper;

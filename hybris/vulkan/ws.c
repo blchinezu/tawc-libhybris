@@ -105,6 +105,13 @@ void ws_prepareSwapchain(const VkSwapchainCreateInfoKHR* pCreateInfo)
     if (ws->prepareSwapchain)
         ws->prepareSwapchain(pCreateInfo);
 }
+
+void ws_setPresentDamage(const VkRectLayerKHR* rects, uint32_t count)
+{
+    _init_ws();
+    if (ws->setPresentDamage)
+        ws->setPresentDamage(rects, count);
+}
 #endif
 
 #ifdef WANT_X11

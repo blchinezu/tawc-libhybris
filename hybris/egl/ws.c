@@ -210,4 +210,18 @@ EGLBoolean ws_eglGetConfigAttrib(struct _EGLDisplay *dpy, EGLConfig config,
 	return ws->eglGetConfigAttrib(dpy, config, attribute, out_value);
 }
 
+EGLBoolean ws_queryBufferAge(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win, EGLint *age)
+{
+	if (ws == NULL || ws->queryBufferAge == NULL)
+		return EGL_FALSE;
+	return ws->queryBufferAge(dpy, surface, win, age);
+}
+
+EGLBoolean ws_setDamageRegion(EGLDisplay dpy, EGLSurface surface, EGLNativeWindowType win)
+{
+	if (ws == NULL || ws->setDamageRegion == NULL)
+		return EGL_FALSE;
+	return ws->setDamageRegion(dpy, surface, win);
+}
+
 // vim:ts=4:sw=4:noexpandtab

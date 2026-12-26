@@ -58,6 +58,21 @@ public:
     void prepareSwap(EGLint *damage_rects, EGLint damage_n_rects);
     void finishSwap();
 
+    // Who looks after the old picture in the buffers, when the driver leaves
+    // that to the program (see eglplatform_wayland.cpp).
+    enum AgeMode {
+        AGE_NEW,            // nobody asked yet
+        AGE_KEEP,           // the driver keeps it, EGL_BUFFER_PRESERVED
+        AGE_KEEP_LAST,      // the same, for this picture only
+        AGE_REGION,         // the program, with eglSetDamageRegionKHR()
+    } age_mode = AGE_NEW;
+    // True if the driver already holds a buffer that doesn't have the
+    // window's size. Until endDrop() nothing it queues is shown then.
+    bool beginDrop();
+    void endDrop();
+    // True if the last picture sent had another size than the window has now.
+    bool resizedSincePicture();
+
     static void sync_callback(void *data, struct wl_callback *callback, uint32_t serial);
     static void registry_handle_global(void *data, struct wl_registry *registry, uint32_t name,
                        const char *interface, uint32_t version);
@@ -85,12 +100,15 @@ protected:
     virtual int setBuffersFormat(int format);
     virtual int setBuffersDimensions(int width, int height);
     virtual int setBufferCount(int cnt);
+    virtual int bufferAge() const;
 
 private:
     WaylandNativeWindowBuffer *addBuffer();
+    WaylandNativeWindowBuffer *pickBuffer();
     void destroyBuffer(WaylandNativeWindowBuffer *);
     void destroyBuffers();
     int readQueue(bool block);
+    void waitForBuffer(int ms);
 
     std::list<WaylandNativeWindowBuffer *> m_bufList;
     std::list<WaylandNativeWindowBuffer *> fronted;
@@ -107,7 +125,19 @@ private:
     pthread_cond_t cond;
     int m_queueReads;
     int m_freeBufs;
-    EGLint *m_damage_rects, m_damage_n_rects;
+    // The most it may have. They are made when they are needed.
+    int m_maxBufs = 3;
+    // Pictures sent so far, and the age of the one in the buffer dequeued
+    // last. The compositor only reads buffers.
+    uint64_t m_pictures = 0;
+    int m_buffer_age = 0;
+    // Size of the buffer the driver holds, 0 if none.
+    int m_taken_width = 0, m_taken_height = 0;
+    bool m_drop = false;
+    // Handed over a buffer in this swap already. A driver that keeps the old
+    // picture dequeues the next one in the same swap.
+    bool m_queued = false;
+    EGLint *m_damage_rects = NULL, m_damage_n_rects = 0;
     struct wl_callback *frame_callback;
     // Between prepareSwap() and finishSwap(). With swap interval 0 the
     // picture of that swap takes its throttling wl_display.sync along, in
