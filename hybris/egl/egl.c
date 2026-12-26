@@ -421,16 +421,31 @@ const char * eglQueryString(EGLDisplay dpy, EGLint name)
 
 #ifdef WANT_WAYLAND
 	if (dpy == EGL_NO_DISPLAY && name == EGL_EXTENSIONS) {
-		const char *ret = _eglQueryString(dpy, name);
 		static char eglextensionsbuf[2048];
-		snprintf(eglextensionsbuf, 2046, "%s %s", ret,
+		char buf[sizeof(eglextensionsbuf)] =
 			"EGL_EXT_client_extensions EGL_EXT_platform_wayland EGL_KHR_platform_wayland"
 #ifdef WANT_X11
 			" EGL_EXT_platform_x11 EGL_KHR_platform_x11"
 #endif
-		);
-		ret = eglextensionsbuf;
-		return ret;
+			;
+		const char *ext = _eglQueryString(dpy, name);
+		size_t len, used = strlen(buf);
+		/* Android's loader can hand out ANGLE's displays and says so.
+		 * This is not ANGLE, and Firefox takes the name for it: it then
+		 * asks for contexts with ANGLE's attributes, and the driver
+		 * refuses those. */
+		for (; ext && *(ext += strspn(ext, " ")); ext += len) {
+			len = strcspn(ext, " ");
+			if (!strncmp(ext, "EGL_ANGLE_", 10) || used + len + 2 > sizeof(buf))
+				continue;
+			buf[used++] = ' ';
+			memcpy(buf + used, ext, len);
+			used += len;
+		}
+		memset(buf + used, 0, sizeof(buf) - used);
+		/* The same bytes each time, another thread may be reading. */
+		memcpy(eglextensionsbuf, buf, sizeof(buf));
+		return eglextensionsbuf;
 	}
 #endif
 
